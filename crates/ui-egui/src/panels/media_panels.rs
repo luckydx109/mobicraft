@@ -22,14 +22,16 @@ use super::panel_kit as kit;
 use crate::theme::Tokens;
 use crate::{EffectcraftApp, widgets};
 
-// ---------------------------------------------------------------- Media Browser
+// Media Browser
 
-type Thumb = Option<(egui::TextureHandle, [u32; 2])>;
+pub(crate) type Thumb = Option<(egui::TextureHandle, [u32; 2])>;
 type Listing = (f64, Arc<Result<Vec<mb::Entry>, String>>);
 
-/// Thumbnail of a file (cached per path; `None` while not decoded or not decodable).
-fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, path: &str, budget: &mut u32) -> Thumb {
-    let id = egui::Id::new(("mb-thumb", path));
+/// Thumbnail of a file, at most `max_px` on its longer side (cached per path and size; `None`
+/// while not decoded or not decodable). The Media Browser's tiles and the import file browser's
+/// preview.
+pub(crate) fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, path: &str, budget: &mut u32, max_px: u32) -> Thumb {
+    let id = egui::Id::unique(("mb-thumb", path, max_px));
     if let Some(t) = ctx.data(|d| d.get_temp::<Thumb>(id)) {
         return t;
     }
@@ -46,7 +48,7 @@ fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, path: &str, budget: &mut
         // A synthetic item id keyed by the path (the frame cache keys on the path).
         let hid = path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) | (1 << 62);
         let img = app.session.footage.frame(ItemId(hid), &f, effectcraft_engine::time::Tick::ZERO)?;
-        let step = (img.width.max(img.height) as f32 / 128.0).ceil().max(1.0) as u32;
+        let step = (img.width.max(img.height) as f32 / max_px.max(1) as f32).ceil().max(1.0) as u32;
         let (w, h) = (img.width.div_ceil(step), img.height.div_ceil(step));
         let full = img.to_rgba8();
         let mut px = Vec::with_capacity((w * h * 4) as usize);
@@ -56,13 +58,44 @@ fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, path: &str, budget: &mut
                 px.extend_from_slice(&full[i..i + 4]);
             }
         }
-        let tex = ctx.load_texture(format!("mb-{path}"), egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), egui::TextureOptions::LINEAR);
+        let tex = ctx.load_texture(
+            format!("mb-{max_px}-{path}"),
+            egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px),
+            egui::TextureOptions::LINEAR,
+        );
         Some((tex, [w, h]))
     })();
     ctx.data_mut(|d| d.insert_temp(id, thumb.clone()));
     thumb
 }
 
+/// The Favorites column: one clickable row per place, the current folder `dir` highlighted.
+fn places_column(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, side: Rect, places: &[(String, String)], dir: &str) {
+    let t = app.tokens;
+    let mut fy = side.min.y + 22.0;
+    for (i, (name, path)) in places.iter().enumerate() {
+        let r = Rect::from_min_size(pos2(side.min.x, fy), vec2(side.width(), 20.0));
+        let resp = ui.interact(r, egui::Id::unique(("mb-fav", i)), Sense::click());
+        if path == dir {
+            p.rect_filled(r, 0.0, t.row_selected);
+        } else if resp.hovered() {
+            p.rect_filled(r, 0.0, t.hover);
+        }
+        p.text(pos2(r.min.x + 14.0, r.center().y), Align2::LEFT_CENTER, name, Tokens::ui(12.0), t.text);
+        app.auto.add(&format!("mediaBrowser.place.{i}"), r, name);
+        if resp.clicked() {
+            kit::exec(app, "mediaBrowser.go", json!({"path": path}));
+        }
+        fy += 20.0;
+    }
+}
+
+/// The Media Browser panel: a toolbar (up, home, favourite, "Media only" filter and the browser's
+/// own actions), the current path, the favourite places and a tile grid of the folder's entries
+/// with thumbnails for images and videos. Double-click opens a folder or imports a file; files
+/// drag out as [`DragPayload::Files`] and a context menu copies paths, imports (optionally into the
+/// comp) or adds a favourite. The listing is cached per folder and filter for a second, and every
+/// change runs a `mediaBrowser.*` command.
 pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     let ctx = ui.ctx().clone();
@@ -76,7 +109,7 @@ pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let st = app.session.state.media_browser.clone();
     let dir = st.folder.clone().unwrap_or_else(|| b.home());
     // Listing cached per folder for a second.
-    let lid = egui::Id::new(("mb-list", dir.clone(), st.importable_only));
+    let lid = egui::Id::unique(("mb-list", dir.clone(), st.importable_only));
     let now = ctx.input(|i| i.time);
     let listing: Option<Listing> = ctx.data(|d| d.get_temp(lid));
     let entries = match listing {
@@ -130,26 +163,14 @@ pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let side = Rect::from_min_max(pos2(rect.min.x, rect.min.y + 54.0), pos2(rect.min.x + 160.0_f32.min(rect.width() * 0.3), rect.max.y));
     p.line_segment([side.right_top(), side.right_bottom()], Stroke::new(1.0, t.separator));
     p.text(pos2(side.min.x + 10.0, side.min.y + 10.0), Align2::LEFT_CENTER, tr("Favorites"), Tokens::semibold(11.5), t.text_dim);
-    let mut fy = side.min.y + 22.0;
-    let mut places: Vec<(String, String)> = b.places();
+    if let Some(after) = b.places_refresh_interval() {
+        ctx.request_repaint_after(after);
+    }
+    let mut places = b.places();
     places.extend(
         st.favorites.iter().map(|f| (std::path::Path::new(f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone()), f.clone())),
     );
-    for (i, (name, path)) in places.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(side.min.x, fy), vec2(side.width(), 20.0));
-        let resp = ui.interact(r, egui::Id::new(("mb-fav", i)), Sense::click());
-        if *path == dir {
-            p.rect_filled(r, 0.0, t.row_selected);
-        } else if resp.hovered() {
-            p.rect_filled(r, 0.0, t.hover);
-        }
-        p.text(pos2(r.min.x + 14.0, r.center().y), Align2::LEFT_CENTER, name, Tokens::ui(12.0), t.text);
-        app.auto.add(&format!("mediaBrowser.place.{i}"), r, name);
-        if resp.clicked() {
-            kit::exec(app, "mediaBrowser.go", json!({"path": path}));
-        }
-        fy += 20.0;
-    }
+    places_column(app, ui, &p, side, &places, &dir);
     // Files.
     let list = Rect::from_min_max(pos2(side.max.x + 1.0, side.min.y), rect.max);
     let entries = match entries.as_ref() {
@@ -159,10 +180,11 @@ pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             return;
         }
     };
+    let scroll = widgets::PanelScroll::begin(ui, egui::Id::unique("mb-scroll"), list);
+    let list = scroll.content;
     let tile = vec2(140.0, 112.0);
     let cols = ((list.width() - 8.0) / tile.x).floor().max(1.0) as usize;
     let mut budget = 2u32;
-    let scroll = widgets::PanelScroll::begin(ui, egui::Id::new("mb-scroll"), list);
     let lp = p.with_clip_rect(list);
     let mut actions: Vec<(&str, Value)> = vec![];
     for (i, e) in entries.iter().enumerate() {
@@ -173,14 +195,14 @@ pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         if !r.intersects(list) {
             continue;
         }
-        let resp = ui.interact(r.intersect(list), egui::Id::new(("mb-entry", &e.path)), Sense::click_and_drag());
+        let resp = ui.interact(r.intersect(list), egui::Id::unique(("mb-entry", &e.path)), Sense::click_and_drag());
         app.auto.add(&format!("mediaBrowser.entry.{}", e.name), r, &e.name);
         lp.rect_filled(r, 4.0, if resp.hovered() { t.hover } else { t.row });
         let thumb = Rect::from_min_max(r.min + vec2(6.0, 6.0), pos2(r.max.x - 6.0, r.max.y - 26.0));
         lp.rect_filled(thumb, 3.0, Color32::from_rgb(0x18, 0x18, 0x18));
         let kind = if e.is_dir { "Folder" } else { e.kind.unwrap_or("File") };
         match (e.is_dir, e.kind) {
-            (false, Some("image" | "video")) => match thumbnail(app, &ctx, &e.path, &mut budget) {
+            (false, Some("image" | "video")) => match thumbnail(app, &ctx, &e.path, &mut budget, 128) {
                 Some((tex, [w, h])) => {
                     let s = (thumb.width() / w as f32).min(thumb.height() / h as f32);
                     lp.image(
@@ -245,7 +267,7 @@ pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 }
 
-// ---------------------------------------------------------------- Metadata
+// Metadata
 
 fn rows_of(v: &Value) -> Vec<(String, String)> {
     let Some(o) = v.as_object() else { return vec![] };
@@ -264,7 +286,7 @@ fn rows_of(v: &Value) -> Vec<(String, String)> {
 
 /// An editable comment field; returns the edited text when it changes.
 fn comment_field(ui: &mut egui::Ui, r: Rect, id: &str, text: &str) -> Option<String> {
-    let key = egui::Id::new(("meta-comment", id));
+    let key = egui::Id::unique(("meta-comment", id));
     let mut buf: String = ui.data(|d| d.get_temp(key)).unwrap_or_else(|| text.to_string());
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
     let resp = child.add(egui::TextEdit::multiline(&mut buf).desired_width(r.width()).desired_rows(2).hint_text(tr("Add a comment")));
@@ -329,8 +351,6 @@ pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 }
 
-// ---------------------------------------------------------------- Progress
-
 pub fn progress(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     let p = ui.painter().with_clip_rect(rect);
@@ -390,9 +410,10 @@ fn progress_bar(p: &egui::Painter, bar: Rect, frac: f32, t: &Tokens) {
     p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac.clamp(0.0, 1.0), bar.height())), 3.0, t.accent);
 }
 
-/// The Importing card, bottom left over the panels while files import in the background (dropped
-/// or picked in the Import dialog): the file being read, how many are left, and Cancel (#270).
-/// Returns the height it takes, so toasts sit above it.
+/// The progress card, bottom left over the panels while files import in the background (dropped
+/// or picked in the Import dialog: the file being read, how many are left, #270) or the disk
+/// cache's files are deleted after a purge, with Cancel. Returns the height it takes, so toasts
+/// sit above it.
 pub fn import_card(app: &mut EffectcraftApp, ui: &mut egui::Ui, full: Rect) -> f32 {
     if app.session.tasks.is_empty() {
         return 0.0;
@@ -400,7 +421,7 @@ pub fn import_card(app: &mut EffectcraftApp, ui: &mut egui::Ui, full: Rect) -> f
     let t = app.tokens;
     let w = 320.0_f32.min(full.width() - 32.0).max(120.0);
     let mut bottom = full.max.y - 16.0;
-    for j in app.session.jobs().into_iter().filter(|j| j.kind == "import" && j.running) {
+    for j in app.session.jobs().into_iter().filter(|j| matches!(j.kind.as_str(), "import" | "diskPurge") && j.running) {
         let r = Rect::from_min_max(pos2(full.min.x + 16.0, bottom - 56.0), pos2(full.min.x + 16.0 + w, bottom));
         let p = ui.painter();
         p.rect_filled(r, 6.0, t.panel_bg);
@@ -410,61 +431,12 @@ pub fn import_card(app: &mut EffectcraftApp, ui: &mut egui::Ui, full: Rect) -> f
         widgets::text_fit(p, pos2(x0, r.min.y + 15.0), Align2::LEFT_CENTER, &j.label, Tokens::medium(12.0), inner - 64.0, t.text);
         widgets::text_fit(p, pos2(x0, r.min.y + 32.0), Align2::LEFT_CENTER, &j.message, Tokens::ui(11.5), inner, t.text_dim);
         progress_bar(p, Rect::from_min_size(pos2(x0, r.min.y + 42.0), vec2(inner, 6.0)), j.fraction.unwrap_or(0.0) as f32, &t);
-        app.auto.add(&format!("import.job.{}", j.id), r, &j.message);
-        if kit::button(app, ui, Rect::from_min_size(pos2(r.max.x - 68.0, r.min.y + 6.0), vec2(56.0, 18.0)), &format!("import.cancel.{}", j.id), "Cancel", false)
-        {
+        app.auto.add(&format!("{}.job.{}", j.kind, j.id), r, &j.message);
+        let cancel = format!("{}.cancel.{}", j.kind, j.id);
+        if kit::button(app, ui, Rect::from_min_size(pos2(r.max.x - 68.0, r.min.y + 6.0), vec2(56.0, 18.0)), &cancel, "Cancel", false) {
             kit::exec(app, "jobs.cancel", json!({"job": j.id}));
         }
         bottom = r.min.y - 8.0;
     }
     full.max.y - 16.0 - bottom
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "Media Browser warm listing cache benchmark"]
-    fn listing_cache_benchmark() {
-        let ctx = egui::Context::default();
-        let entries: Vec<_> = (0..1000)
-            .map(|i| mb::Entry {
-                name: format!("Clip {i:04}.mov"),
-                path: format!("/Shoot/作品 Clip {i:04}.mov"),
-                is_dir: false,
-                size: 1,
-                modified: None,
-                kind: Some("video"),
-            })
-            .collect();
-        let old_id = egui::Id::new("old-list");
-        let new_id = egui::Id::new("new-list");
-        ctx.data_mut(|d| {
-            d.insert_temp(old_id, (0.0, Ok::<_, String>(entries.clone())));
-            d.insert_temp(new_id, (0.0, Arc::new(Ok::<_, String>(entries))));
-        });
-        let (_, original) = ctx.data(|d| d.get_temp::<Listing>(new_id)).unwrap();
-        assert_eq!(original.as_ref().as_ref().unwrap()[0].name, "Clip 0000.mov");
-        let mut before = Vec::new();
-        let mut after = Vec::new();
-        for _ in 0..5 {
-            let start = std::time::Instant::now();
-            for _ in 0..1000 {
-                let _ = std::hint::black_box(ctx.data(|d| d.get_temp::<(f64, Result<Vec<mb::Entry>, String>)>(old_id)).unwrap());
-            }
-            before.push(start.elapsed());
-            let start = std::time::Instant::now();
-            for _ in 0..1000 {
-                std::hint::black_box(ctx.data(|d| d.get_temp::<Listing>(new_id)).unwrap());
-            }
-            after.push(start.elapsed());
-        }
-        let (_, cached) = ctx.data(|d| d.get_temp::<Listing>(new_id)).unwrap();
-        assert!(Arc::ptr_eq(&original, &cached));
-        assert_eq!(cached.as_ref().as_ref().unwrap().last().unwrap().name, "Clip 0999.mov");
-        before.sort();
-        after.sort();
-        println!("1,000 Media Browser entries, median per warm cache lookup: {:?} -> {:?}", before[2] / 1000, after[2] / 1000);
-    }
 }

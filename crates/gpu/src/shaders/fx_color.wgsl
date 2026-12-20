@@ -7,7 +7,7 @@
 // util::unpremul: straight colour (0 when alpha ≤ 1e-6).
 fn fxc_unpremul(px: vec4<f32>) -> vec3<f32> {
     if (px.w > 1e-6) {
-        return px.xyz / px.w;
+        return unpremul_rgb(px.xyz, px.w);
     }
     return vec3<f32>(0.0);
 }
@@ -75,8 +75,9 @@ fn fxc_colorama_phase(c: vec3<f32>, a: f32, mode: u32) -> f32 {
 // Selective Color range weights (color2::sc_weights).
 fn fxc_sc_weights(c0: vec3<f32>) -> array<f32, 9> {
     let c = clamp(c0, vec3<f32>(0.0), vec3<f32>(1.0));
-    // Stable descending sort of the channel indices.
-    var idx = vec3<u32>(0u, 1u, 2u);
+    // Stable descending sort of the channel indices. Use an array because llvmpipe does not
+    // preserve dynamically indexed writes to vector components here.
+    var idx = array<u32, 3>(0u, 1u, 2u);
     for (var i = 1u; i < 3u; i++) {
         var j = i;
         while (j > 0u && c[idx[j]] > c[idx[j - 1u]]) {
@@ -86,25 +87,50 @@ fn fxc_sc_weights(c0: vec3<f32>) -> array<f32, 9> {
             j--;
         }
     }
-    let mx = c[idx.x];
-    let md = c[idx.y];
-    let mn = c[idx.z];
+    let mx = c[idx[0]];
+    let md = c[idx[1]];
+    let mn = c[idx[2]];
     var w = array<f32, 9>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     var prim = array<u32, 3>(0u, 2u, 4u);
     var sec = array<u32, 3>(3u, 5u, 1u);
-    w[prim[idx.x]] = mx - md;
-    w[sec[idx.z]] = md - mn;
+    w[prim[idx[0]]] = mx - md;
+    w[sec[idx[2]]] = md - mn;
     w[6] = max((mn - 0.5) * 2.0, 0.0);
     w[8] = max((0.5 - mx) * 2.0, 0.0);
     w[7] = clamp(1.0 - (abs(mx - 0.5) + abs(mn - 0.5)), 0.0, 1.0);
     return w;
 }
 
+// Black & White's Tint (effects::color_fx::bw_tint): the tint's hue and saturation at the
+// gray's luminosity (Color blend, weights 0.3 / 0.59 / 0.11, channels clipped toward the gray).
+// The weights are effects::BW_TINT_LUMA (checked by the test shader_constants_match_the_cpu).
+fn fxc_bw_tint(tint: vec3<f32>, gray: f32) -> vec3<f32> {
+    if (!(gray > 0.0)) {
+        return vec3<f32>(0.0);
+    }
+    if (gray >= 1.0) {
+        return vec3<f32>(gray);
+    }
+    let w = vec3<f32>(0.3, 0.59, 0.11);
+    let c = tint + vec3<f32>(gray - dot(tint, w));
+    let l = dot(c, w);
+    let n = min(min(c.x, c.y), c.z);
+    let x = max(max(c.x, c.y), c.z);
+    var o = c;
+    if (n < 0.0 && l - n > 1e-9) {
+        o = vec3<f32>(l) + (o - vec3<f32>(l)) * l / (l - n);
+    }
+    if (x > 1.0 && x - l > 1e-9) {
+        o = vec3<f32>(l) + (o - vec3<f32>(l)) * (1.0 - l) / (x - l);
+    }
+    return o;
+}
+
 // u[0].x = op:
 //  1 Color Balance   f[0] = shadows, f[1] = midtones, f[2] = highlights; u[0].y = preserve luminosity
 //  2 Vibrance        f[0] = (vibrance, saturation)
 //  3 Black & White   f[0] = (reds, yellows, greens, cyans), f[1] = (blues, magentas);
-//                    u[0].y = tint; f[2] = (tint hue, tint saturation)
+//                    u[0].y = tint; f[2] = tint colour
 //  4 Tritone         f[0] = highlights, f[1] = midtones, f[2] = shadows; f[3].x = 1 − blend
 //  5 Colorama        u[0].y = phase mode, u[0].z = interpolate; f[0] = (cycles, shift, 1 − blend)
 //  6 Channel Mixer   f[0..3] = output rows (r, g, b, const); u[0].y = monochrome
@@ -122,7 +148,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
     switch P.u[0].x {
         case 1u: {
             if (a > 0.0) {
-                let c = px.xyz / a;
+                let c = unpremul_rgb(px.xyz, a);
                 let l = clamp(luminance(c), 0.0, 1.0);
                 let ws = clamp(1.0 - l * 2.0, 0.0, 1.0);
                 let wh = clamp(l * 2.0 - 1.0, 0.0, 1.0);
@@ -137,7 +163,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         case 2u: {
             if (a > 0.0) {
-                let c = px.xyz / a;
+                let c = unpremul_rgb(px.xyz, a);
                 let hsl = rgb_to_hsl(c);
                 let vib = P.f[0].x;
                 let sat = P.f[0].y;
@@ -147,7 +173,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         case 3u: {
             if (a > 0.0) {
-                let c = px.xyz / a;
+                let c = unpremul_rgb(px.xyz, a);
                 var w = array<f32, 6>(P.f[0].x, P.f[0].y, P.f[0].z, P.f[0].w, P.f[1].x, P.f[1].y);
                 let hsl = rgb_to_hsl(c);
                 let hp = hsl.x * 6.0;
@@ -159,15 +185,17 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let gray = max(mn + (mx - mn) * wt, 0.0);
                 var o = vec3<f32>(gray);
                 if (P.u[0].y != 0u) {
-                    o = hsl_to_rgb(P.f[2].x, P.f[2].y, min(gray, 1.0));
+                    o = fxc_bw_tint(P.f[2].xyz, gray);
                 }
                 px = vec4<f32>(o * a, a);
             }
         }
         case 4u: {
             if (a > 0.0) {
-                let c = px.xyz / a;
-                let l = clamp(luminance(c), 0.0, 1.0);
+                let c = unpremul_rgb(px.xyz, a);
+                // Rec. 601 weights, as effects::color_fx::tritone: effects::LUMA_601 (checked by
+                // the test shader_constants_match_the_cpu).
+                let l = clamp(dot(c, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
                 var t: vec3<f32>;
                 if (l < 0.5) {
                     t = fxc_mix(P.f[2].xyz, P.f[1].xyz, l * 2.0);
@@ -179,7 +207,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         case 5u: {
             if (a > 0.0) {
-                let c = px.xyz / a;
+                let c = unpremul_rgb(px.xyz, a);
                 var ph = fract_euclid(fxc_colorama_phase(c, a, P.u[0].y) * P.f[0].x + P.f[0].y);
                 if (P.u[0].z == 0u) {
                     ph = floor(ph * 6.0) / 6.0;
@@ -190,7 +218,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         case 6u: {
             if (a > 0.0) {
-                let c = px.xyz / a;
+                let c = unpremul_rgb(px.xyz, a);
                 var o: vec3<f32>;
                 for (var i = 0; i < 3; i++) {
                     let r = P.f[i];

@@ -1,0 +1,671 @@
+use super::*;
+use egui::{Event, Id, Modifiers, PointerButton, pos2, vec2};
+
+struct Scrub {
+    ctx: Context,
+    value: f64,
+    bounds: Rect,
+    time: f64,
+    accept_warp: bool,
+    warps: Vec<Pos2>,
+    standard: bool,
+    ordinary: bool,
+    angle: bool,
+    angle_rects: Option<(Rect, Rect)>,
+    modifiers: Modifiers,
+    injected: bool,
+}
+
+impl Scrub {
+    fn new() -> Self {
+        Self {
+            ctx: Context::default(),
+            value: 0.0,
+            bounds: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)),
+            time: 0.0,
+            accept_warp: true,
+            warps: Vec::new(),
+            standard: false,
+            ordinary: false,
+            angle: false,
+            angle_rects: None,
+            modifiers: Modifiers::NONE,
+            injected: false,
+        }
+    }
+
+    fn frame(&mut self, events: Vec<Event>, focused: bool) {
+        self.time += 0.02;
+        let mut raw =
+            RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(self.time), events, focused, ..Default::default() };
+        raw.events.push(Event::ModifiersChanged(self.modifiers));
+        prepare_input(&self.ctx, &mut raw, self.injected);
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            if self.standard {
+                ui.put(
+                    Rect::from_min_size(pos2(100.0, 100.0), vec2(60.0, 20.0)),
+                    crate::widgets::drag_value(egui::DragValue::new(&mut self.value).speed(1.0).max_decimals(3)),
+                );
+            } else if self.ordinary {
+                ui.interact(Rect::from_min_size(pos2(100.0, 100.0), vec2(60.0, 20.0)), Id::unique("ordinary"), egui::Sense::drag());
+            } else if self.angle {
+                let (rr, dr, value) = crate::panels::fx_widgets::angle_field(
+                    ui,
+                    pos2(100.0, 100.0),
+                    Id::unique("scrub"),
+                    self.value,
+                    1,
+                    &crate::theme::Tokens::for_kind(crate::theme::ThemeKind::Dark),
+                );
+                self.angle_rects = Some((rr, dr));
+                if let Some(v) = value {
+                    self.value = v;
+                }
+            } else {
+                let (_, value, _) = crate::widgets::hot_number_at(
+                    ui,
+                    pos2(100.0, 100.0),
+                    Id::unique("scrub"),
+                    self.value,
+                    &crate::widgets::HotSpec { speed: 1.0, range: (-1e9, 1e9), decimals: 1, suffix: "" },
+                    &crate::theme::Tokens::for_kind(crate::theme::ThemeKind::Dark),
+                );
+                if let Some(v) = value {
+                    self.value = v;
+                }
+            }
+            finish_frame(ui.ctx(), self.bounds, |p| {
+                self.warps.push(p);
+                self.accept_warp.then_some(p)
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    fn move_to(&mut self, p: Pos2) {
+        self.frame(vec![Event::PointerMoved(p)], true);
+    }
+
+    fn begin(&mut self) {
+        self.frame(vec![], true);
+        let p = pos2(105.0, 108.0);
+        self.frame(
+            vec![Event::PointerMoved(p), Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+            true,
+        );
+        self.move_to(p + vec2(10.0, 0.0));
+    }
+}
+
+#[test]
+fn angle_degrees_continue_across_zero_and_repeated_monitor_wraps() {
+    for initial in [359.5, -720.0] {
+        for direction in [-1.0, 1.0] {
+            let mut s = Scrub::new();
+            s.angle = true;
+            s.value = initial;
+            s.frame(vec![], true);
+            let p = s.angle_rects.unwrap().1.center();
+            s.frame(
+                vec![Event::PointerMoved(p), Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+                true,
+            );
+            let mut last = p;
+            let mut expected = initial;
+            for step in 0..800 {
+                let direction = if step < 400 { direction } else { -direction };
+                let next = pos2((last.x + direction * 13.0).clamp(1.0, 799.0), last.y);
+                expected += f64::from(next.x - last.x) * 0.5;
+                let count = s.warps.len();
+                s.move_to(next);
+                assert!((s.value - expected).abs() < 1e-6, "initial={initial}, direction={direction}, actual={}, expected={expected}", s.value);
+                last = next;
+                if s.warps.len() > count {
+                    last = *s.warps.last().unwrap();
+                    s.move_to(last);
+                    assert!((s.value - expected).abs() < 1e-6, "the teleport must not reset the angle");
+                }
+            }
+            assert!(s.warps.len() >= 5);
+        }
+    }
+}
+
+#[test]
+fn numeric_drag_wraps_repeatedly_without_counting_the_teleport() {
+    let mut s = Scrub::new();
+    s.begin();
+    for _ in 0..5 {
+        s.move_to(pos2(799.0, 108.0));
+        let target = *s.warps.last().expect("numeric drag must wrap at the monitor edge");
+        assert!(target.x < 16.0);
+        let before = s.value;
+        s.move_to(target);
+        assert_eq!(s.value, before, "the warp itself must not change the value");
+        s.move_to(target + vec2(20.0, 0.0));
+        assert_eq!(s.value, before + 20.0);
+    }
+    assert_eq!(s.warps.len(), 5);
+    s.move_to(pos2(0.0, 108.0));
+    let target = *s.warps.last().unwrap();
+    assert!(target.x > 780.0);
+    let before = s.value;
+    s.move_to(target - vec2(3.0, 0.0));
+    assert_eq!(s.value, before - 3.0, "coalesced movement after a left-edge warp is preserved");
+}
+
+/// An agent's `ui.drag` over the control channel scrubs the value but never moves the user's
+/// real cursor, even at the window's (monitor's) edge.
+#[test]
+fn injected_drags_never_warp_the_real_cursor() {
+    let mut s = Scrub::new();
+    s.injected = true;
+    s.begin();
+    s.move_to(pos2(799.0, 108.0));
+    assert!(s.warps.is_empty());
+}
+
+#[test]
+fn normal_pointer_movement_does_not_warp() {
+    let mut s = Scrub::new();
+    s.move_to(pos2(799.0, 108.0));
+    assert!(s.warps.is_empty());
+}
+
+#[test]
+fn standard_editor_wraps_at_top_bottom_and_corner_without_a_value_jump() {
+    let mut s = Scrub::new();
+    s.standard = true;
+    s.begin();
+    for edge in [pos2(200.0, 0.0), pos2(200.0, 599.0), pos2(799.0, 599.0)] {
+        s.move_to(edge);
+        let target = *s.warps.last().unwrap();
+        assert_ne!(target, edge);
+        let before = s.value;
+        s.move_to(target);
+        assert_eq!(s.value, before);
+        s.move_to(target + vec2(5.0, -5.0));
+        assert_eq!(s.value, before + 10.0);
+    }
+}
+
+#[test]
+fn release_and_focus_loss_end_wrapping_and_restore_normal_hit_testing() {
+    for lose_focus in [false, true] {
+        let mut s = Scrub::new();
+        s.begin();
+        s.move_to(pos2(799.0, 108.0));
+        let target = *s.warps.last().unwrap();
+        s.move_to(target);
+        let value = s.value;
+        let events = if lose_focus {
+            vec![Event::WindowFocused(false)]
+        } else {
+            vec![Event::PointerButton { pos: target, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]
+        };
+        s.frame(events, !lose_focus);
+        s.move_to(pos2(799.0, 108.0));
+        assert_eq!(s.warps.len(), 1);
+        assert_eq!(s.value, value);
+        assert_eq!(s.ctx.input(|i| i.pointer.latest_pos()), Some(pos2(799.0, 108.0)));
+        s.begin();
+        s.move_to(pos2(799.0, 108.0));
+        assert_eq!(s.warps.len(), 2, "the next independent drag still wraps");
+    }
+}
+
+#[test]
+fn object_drag_does_not_wrap_and_failed_warp_is_not_retried() {
+    let mut s = Scrub::new();
+    s.ordinary = true;
+    s.begin();
+    s.move_to(pos2(799.0, 108.0));
+    assert!(s.warps.is_empty());
+
+    let mut s = Scrub::new();
+    s.accept_warp = false;
+    s.begin();
+    s.move_to(pos2(799.0, 108.0));
+    for _ in 0..3 {
+        s.move_to(pos2(799.0, 108.0));
+    }
+    assert_eq!(s.warps.len(), 1);
+    let value = s.value;
+    s.move_to(pos2(779.0, 108.0));
+    assert_eq!(s.value, value - 20.0);
+}
+
+#[test]
+fn modifiers_keep_their_sensitivity_after_wrapping() {
+    for (modifiers, multiplier) in [(Modifiers::SHIFT, 10.0), (Modifiers::COMMAND, 0.1)] {
+        let mut s = Scrub::new();
+        s.modifiers = modifiers;
+        s.begin();
+        s.move_to(pos2(799.0, 108.0));
+        let target = *s.warps.last().unwrap();
+        let value = s.value;
+        s.move_to(target + vec2(10.0, 0.0));
+        assert!((s.value - value - 10.0 * multiplier).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn monitor_rect_can_extend_beyond_the_app_and_have_a_negative_origin() {
+    let mut s = Scrub::new();
+    s.bounds = Rect::from_min_size(pos2(-200.0, -100.0), vec2(1200.0, 800.0));
+    s.begin();
+    s.move_to(pos2(999.0, 108.0));
+    let target = *s.warps.last().unwrap();
+    assert_eq!(target, pos2(-192.0, 108.0));
+    let value = s.value;
+    s.frame(vec![Event::PointerGone, Event::PointerMoved(target)], true);
+    assert_eq!(s.value, value);
+    s.move_to(target + vec2(10.0, 0.0));
+    assert_eq!(s.value, value + 10.0);
+}
+
+#[test]
+fn real_properties_and_angle_drags_keep_each_gesture_in_one_undo_step() {
+    use crate::{EffectcraftApp, dock::PanelKind};
+    use effectcraft_engine::project::LayerId;
+    use eframe::App;
+    use serde_json::json;
+
+    for angle in [false, true] {
+        let mut session = effectcraft_host::session();
+        session.execute("comp.new", json!({"width": 32, "height": 16})).unwrap();
+        let lid = session.execute("layer.newSolid", json!({"width": 8, "height": 8})).unwrap()["layer"].as_u64().unwrap();
+        let path = if angle { "transform/rotation" } else { "transform/position" };
+        let prop = session.active_comp().unwrap().layer(LayerId(lid)).unwrap().props.prop(path).unwrap();
+        let uid = prop.uid;
+        let original = prop.value.clone();
+        let undo = session.history.undo.len();
+        let panel = PanelKind::Properties;
+        let id = if angle { format!("properties.prop.{uid}.value") } else { format!("properties.prop.{uid}.value.0") };
+        let mut app = EffectcraftApp::new(session);
+        app.show_panel(panel);
+        app.toggle_maximize(panel);
+        let ctx = Context::default();
+        crate::framework::install_headless(&ctx);
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut time = 0.0;
+        let mut step = |app: &mut EffectcraftApp, events| {
+            time += 1.0 / 60.0;
+            let mut raw = RawInput { screen_rect: Some(bounds), time: Some(time), events, ..Default::default() };
+            app.raw_input_hook(&ctx, &mut raw);
+            let mut warp = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.logic(ui.ctx(), &mut frame);
+                app.ui(ui, &mut frame);
+                finish_frame(ui.ctx(), bounds, |p| {
+                    warp = Some(p);
+                    Some(p)
+                });
+            });
+            out.textures_delta.clear();
+            warp
+        };
+        for _ in 0..4 {
+            step(&mut app, vec![]);
+        }
+        for gesture in 1..=2 {
+            let direction = if gesture == 1 { -1.0 } else { 1.0 };
+            let r = app.auto.find(&id).unwrap().rect;
+            let p = pos2(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+            step(
+                &mut app,
+                vec![Event::PointerMoved(p), Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }],
+            );
+            step(&mut app, vec![Event::PointerMoved(p + vec2(direction * 10.0, 0.0))]);
+            let mut last = p;
+            for _ in 0..3 {
+                let edge = if direction < 0.0 { 1.0 } else { 1599.0 };
+                let target = step(&mut app, vec![Event::PointerMoved(pos2(edge, p.y))]).expect("real property scrubs wrap");
+                let before = app.session.active_comp().unwrap().layer(LayerId(lid)).unwrap().props.find(uid).unwrap().value.clone();
+                step(&mut app, vec![Event::PointerMoved(target)]);
+                assert_eq!(app.session.active_comp().unwrap().layer(LayerId(lid)).unwrap().props.find(uid).unwrap().value, before);
+                last = target + vec2(direction * 10.0, 0.0);
+                step(&mut app, vec![Event::PointerMoved(last)]);
+                if angle {
+                    let value = app.session.active_comp().unwrap().layer(LayerId(lid)).unwrap().props.find(uid).unwrap().value.as_f64();
+                    assert!((value - before.as_f64() - f64::from(direction) * 5.0).abs() < 1e-6);
+                }
+            }
+            step(&mut app, vec![Event::PointerButton { pos: last, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+            assert_eq!(app.session.history.undo.len(), undo + gesture, "each drag is one undo step: {panel:?}");
+        }
+        app.session.execute("edit.undo", json!({})).unwrap();
+        app.session.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.active_comp().unwrap().layer(LayerId(lid)).unwrap().props.find(uid).unwrap().value, original);
+    }
+}
+
+#[test]
+fn letting_go_after_a_wrap_ends_where_the_drag_was_drawn_and_hands_back_the_real_pointer() {
+    let mut s = Scrub::new();
+    s.begin();
+    s.move_to(pos2(799.0, 108.0));
+    let target = *s.warps.last().unwrap();
+    s.move_to(target);
+    let release = |pos| vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }];
+    s.frame(release(target), true);
+    let drawn = s.ctx.input(|i| i.pointer.latest_pos()).unwrap();
+    assert!(drawn.x > 700.0, "the button-up is where the drag was drawn, not on the far side: {drawn:?}");
+    s.frame(vec![], true);
+    assert_eq!(s.ctx.input(|i| i.pointer.latest_pos()), Some(target), "the next frame starts from the real pointer");
+}
+
+#[test]
+fn release_does_not_restore_a_pointer_outdated_by_a_new_press_or_departure() {
+    let press = pos2(345.0, 120.0);
+    for (event, expected) in [
+        (Event::PointerButton { pos: press, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }, Some(press)),
+        (Event::PointerGone, None),
+    ] {
+        let mut s = Scrub::new();
+        s.begin();
+        s.move_to(pos2(799.0, 108.0));
+        let target = *s.warps.last().unwrap();
+        s.move_to(target);
+        s.frame(vec![Event::PointerButton { pos: target, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }, event], true);
+        assert_eq!(s.ctx.data(|d| d.get_temp::<Pos2>(restore_id())), None);
+        s.frame(vec![], true);
+        assert_eq!(s.ctx.input(|i| i.pointer.latest_pos()), expected);
+    }
+}
+
+/// The real app, one frame at a time, with the hooks the desktop frame loop runs around egui.
+struct AppRig {
+    app: crate::EffectcraftApp,
+    ctx: Context,
+    frame: eframe::Frame,
+    time: f64,
+    bounds: Rect,
+}
+
+impl AppRig {
+    fn new(session: effectcraft_engine::Session) -> Self {
+        Self::with_system(session, std::sync::Arc::new(craft_window::system::NoWindows))
+    }
+
+    fn with_system(session: effectcraft_engine::Session, system: std::sync::Arc<dyn craft_window::system::WindowSystem>) -> Self {
+        use crate::dock::PanelKind;
+        let mut app = crate::EffectcraftApp::new(session);
+        app.show_panel(PanelKind::Composition);
+        app.toggle_maximize(PanelKind::Composition);
+        let ctx = Context::default();
+        crate::framework::install_with(&ctx, Default::default(), system).unwrap();
+        let mut rig = Self { app, ctx, frame: eframe::Frame::_new_kittest(), time: 0.0, bounds: Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0)) };
+        for _ in 0..6 {
+            rig.step(vec![]);
+        }
+        rig
+    }
+
+    /// One frame. Returns where the app asked to move the real cursor, if it did.
+    fn step(&mut self, events: Vec<Event>) -> Option<Pos2> {
+        self.step_focused(events, true)
+    }
+
+    fn step_focused(&mut self, events: Vec<Event>, focused: bool) -> Option<Pos2> {
+        use eframe::App;
+        self.time += 1.0 / 60.0;
+        let mut raw = RawInput { screen_rect: Some(self.bounds), time: Some(self.time), events, focused, ..Default::default() };
+        self.app.raw_input_hook(&self.ctx, &mut raw);
+        let (app, frame, bounds) = (&mut self.app, &mut self.frame, self.bounds);
+        let mut warp = None;
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx(), frame);
+            app.ui(ui, frame);
+            finish_frame(ui.ctx(), bounds, |p| {
+                warp = Some(p);
+                Some(p)
+            });
+        });
+        out.textures_delta.clear();
+        warp
+    }
+
+    fn at(&self, comp: [f32; 2]) -> Pos2 {
+        crate::panels::viewer::comp_to_screen(&self.ctx, comp).expect("the viewer has drawn")
+    }
+
+    fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool) -> Option<Pos2> {
+        self.step(vec![Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }])
+    }
+
+    fn undo_steps(&self) -> usize {
+        self.app.session.history.undo.len()
+    }
+
+    /// Drag from `press` to the right edge of the screen and on, then let go.
+    /// Returns the warp target the app asked for, if it did.
+    fn drag_past_the_edge(&mut self, press: Pos2, button: PointerButton, value: impl Fn(&Self) -> f64, writes_undo: bool, trailing_move: bool) -> Option<Pos2> {
+        let undo = self.undo_steps();
+        self.step(vec![Event::PointerMoved(press)]);
+        self.button(press, button, true);
+        self.step(vec![Event::PointerMoved(press + vec2(14.0, 3.0))]);
+        self.step(vec![Event::PointerMoved(press + vec2(40.0, 6.0))]);
+        let target = self.step(vec![Event::PointerMoved(pos2(1599.0, press.y + 6.0))])?;
+        let at_the_edge = value(self);
+        self.step(vec![Event::PointerMoved(target)]);
+        assert!((value(self) - at_the_edge).abs() < 1e-6, "the cursor jump itself changes nothing");
+        let on = target + vec2(30.0, 0.0);
+        self.step(vec![Event::PointerMoved(on)]);
+        let drawn = value(self);
+        assert!((drawn - at_the_edge).abs() > 1e-6, "the drag carries on after the wrap");
+        // The button comes up one step further on, with or without a last move in the same frame.
+        let up = on + vec2(5.0, 0.0);
+        let mut events = vec![Event::PointerButton { pos: up, button, pressed: false, modifiers: Modifiers::NONE }];
+        if trailing_move {
+            events.push(Event::PointerMoved(up));
+        }
+        self.step(events);
+        self.step(vec![]);
+        let (last_step, jump_back) = ((value(self) - drawn).abs(), (drawn - at_the_edge).abs());
+        assert!(last_step < jump_back, "letting go leaves it where it was drawn, not on the far side: {drawn} -> {}", value(self));
+        assert_eq!(self.undo_steps(), undo + usize::from(writes_undo), "the whole drag is one undo step");
+        Some(target)
+    }
+}
+
+fn viewer_session() -> (effectcraft_engine::Session, u64) {
+    use serde_json::json;
+    let mut session = effectcraft_host::session();
+    session.execute("comp.new", json!({"width": 640, "height": 360, "duration": 2})).unwrap();
+    let solid = session.execute("layer.newSolid", json!({"width": 200, "height": 200})).unwrap()["layer"].as_u64().unwrap();
+    session.execute("layer.select", json!({"layers": [solid]})).unwrap();
+    (session, solid)
+}
+
+/// The first number of a layer property (its x for a position, scale or anchor).
+fn prop(rig: &AppRig, layer: u64, path: &str) -> f64 {
+    use effectcraft_engine::project::LayerId;
+    rig.app.session.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.prop(path).unwrap().value.as_f64()
+}
+
+#[test]
+fn viewer_moves_scales_rotations_anchor_drags_and_pans_carry_on_across_the_screen_edge() {
+    use crate::state::Tool;
+    type Value = Box<dyn Fn(&AppRig) -> f64>;
+    let cases: Vec<(&str, Tool, PointerButton, [f32; 2], bool, fn(u64) -> Value)> = vec![
+        ("move", Tool::Selection, PointerButton::Primary, [300.0, 150.0], true, |l| Box::new(move |r: &AppRig| prop(r, l, "transform/position"))),
+        ("scale", Tool::Selection, PointerButton::Primary, [420.0, 180.0], true, |l| Box::new(move |r: &AppRig| prop(r, l, "transform/scale"))),
+        ("rotate", Tool::Rotate, PointerButton::Primary, [370.0, 180.0], true, |l| Box::new(move |r: &AppRig| prop(r, l, "transform/rotation"))),
+        ("anchor", Tool::PanBehind, PointerButton::Primary, [320.0, 180.0], true, |l| Box::new(move |r: &AppRig| prop(r, l, "transform/anchor"))),
+        ("hand pan", Tool::Hand, PointerButton::Primary, [320.0, 180.0], false, |_| Box::new(|r: &AppRig| f64::from(r.app.ui.viewer.pan[0]))),
+        ("middle-button pan", Tool::Selection, PointerButton::Middle, [320.0, 180.0], false, |_| Box::new(|r: &AppRig| f64::from(r.app.ui.viewer.pan[0]))),
+    ];
+    for (name, tool, button, comp, writes_undo, value) in cases {
+        let (session, solid) = viewer_session();
+        let mut rig = AppRig::new(session);
+        rig.app.ui.tool = tool;
+        rig.step(vec![]);
+        let press = rig.at(comp);
+        let target = rig.drag_past_the_edge(press, button, value(solid), writes_undo, name == "scale" || name == "anchor");
+        assert!(target.is_some_and(|t| t.x < 16.0), "{name}: the drag wraps at the screen edge");
+    }
+}
+
+#[test]
+fn control_drag_survives_the_native_buttons_up_snapshot() {
+    use craft_window::system::{FakeSystem, HeldButtons};
+    use serde_json::json;
+
+    let up = Some(HeldButtons::NONE);
+    for (held, focused, shift) in [(None, true, false), (up, true, false), (up, false, false), (up, false, true)] {
+        let system = std::sync::Arc::new(FakeSystem::new());
+        system.set_buttons_held(held);
+        let (mut session, solid) = viewer_session();
+        // Shift toggles the hit layer before the viewer builds the move set.
+        // Start unselected so that a Shift drag selects the layer it moves.
+        if shift {
+            session.execute("layer.select", json!({"layers": []})).unwrap();
+        }
+        let mut rig = AppRig::with_system(session, system.clone());
+        rig.app.ui.tool = crate::state::Tool::Selection;
+        let (from, to) = (rig.at([300.0, 150.0]), rig.at([450.0, 150.0]));
+        let start = prop(&rig, solid, "transform/position");
+        let undo = rig.undo_steps();
+        let params = json!({"from":{"x":from.x,"y":from.y},"to":{"x":to.x,"y":to.y},"steps":12,"modifiers":{"shift":shift}});
+        let (request, reply) = crate::ControlRequest::new("ui.drag", params);
+        let (tx, rx) = std::sync::mpsc::channel();
+        rig.app.control_rx = Some(rx);
+        tx.send(request).unwrap();
+        let mut releases = vec![];
+        let mut result = None;
+        for _ in 0..32 {
+            assert_eq!(rig.step_focused(vec![], focused), None);
+            rig.ctx.input(|input| {
+                for event in &input.events {
+                    if let Event::PointerButton { button: PointerButton::Primary, pressed: false, pos, modifiers } = event {
+                        releases.push((*pos, modifiers.shift));
+                    }
+                }
+            });
+            if let Ok(value) = reply.try_recv() {
+                result = Some(value);
+                break;
+            }
+        }
+        assert_eq!(result.expect("drag reply")["ok"], true);
+        assert_eq!(releases, [(to, shift)], "held={held:?}, focused={focused}, shift={shift}");
+        let travelled = prop(&rig, solid, "transform/position") - start;
+        assert!((travelled - 150.0).abs() < 1.0, "held={held:?}, focused={focused}, shift={shift}: travelled {travelled}");
+        assert_eq!(rig.undo_steps(), undo + 1);
+        assert!(system.warps().is_empty());
+        assert!(!rig.ctx.input(|i| i.pointer.primary_down()));
+
+        // A real press whose release the window missed must still be repaired.
+        if held.is_some() && focused {
+            rig.button(to, PointerButton::Primary, true);
+            assert!(rig.ctx.input(|i| i.pointer.primary_down()));
+            rig.step(vec![Event::PointerMoved(from)]);
+            assert!(rig.ctx.input(|i| i.pointer.primary_released()));
+        }
+    }
+}
+
+/// An agent's drag in a window without keyboard focus, on Wayland: the window's position is
+/// unknown there, so `finish_frame` never runs and only `finish_native` can drop the tracked drag.
+#[test]
+fn an_injected_viewer_drag_in_an_unfocused_window_travels_the_whole_distance() {
+    use eframe::App;
+    // The window never has focus, or loses it once the drag is under way.
+    for focused_frames in [0, 6] {
+        let (session, solid) = viewer_session();
+        let mut rig = AppRig::new(session);
+        let (from, to) = (rig.at([300.0, 150.0]), rig.at([450.0, 150.0]));
+        let start = prop(&rig, solid, "transform/position");
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        rig.app.synthetic.extend([Event::PointerMoved(from), button(from, true)]);
+        rig.app.synthetic.extend((1..=12u8).map(|i| Event::PointerMoved(from.lerp(to, f32::from(i) / 12.0))));
+        rig.app.synthetic.push(button(to, false));
+        // One queued pointer event is applied per frame.
+        for n in 0..rig.app.synthetic.len() + 2 {
+            rig.time += 1.0 / 60.0;
+            let focused = n < focused_frames;
+            let mut raw = RawInput { screen_rect: Some(rig.bounds), time: Some(rig.time), focused, ..Default::default() };
+            rig.app.raw_input_hook(&rig.ctx, &mut raw);
+            let mut out = rig.ctx.run_ui(raw, |ui| {
+                rig.app.logic(ui.ctx(), &mut rig.frame);
+                rig.app.ui(ui, &mut rig.frame);
+            });
+            out.textures_delta.clear();
+            if !focused {
+                assert!(rig.ctx.data(|d| d.get_temp::<State>(state_id())).is_none_or(|s| s.numeric.is_none()), "no drag stays tracked");
+            }
+        }
+        let travelled = prop(&rig, solid, "transform/position") - start;
+        assert!((travelled - 150.0).abs() < 1.0, "focused for {focused_frames} frames: the layer travelled {travelled} of 150");
+    }
+}
+
+#[test]
+fn camera_tool_orbit_carries_on_across_the_screen_edge() {
+    use crate::state::Tool;
+    use serde_json::json;
+    let (mut session, solid) = viewer_session();
+    session.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+    let camera = session.execute("layer.newCamera", json!({"position": [320, 180, -600], "poi": [320, 180, 0]})).unwrap()["layer"].as_u64().unwrap();
+    let mut rig = AppRig::new(session);
+    rig.app.ui.tool = Tool::OrbitScene;
+    rig.step(vec![]);
+    let press = rig.at([320.0, 180.0]);
+    let target = rig.drag_past_the_edge(press, PointerButton::Primary, |r| prop(r, camera, "transform/position"), true, false);
+    assert!(target.is_some_and(|t| t.x < 16.0), "the orbit wraps at the screen edge");
+}
+
+#[test]
+fn viewer_drags_that_end_where_the_pointer_is_keep_stopping_at_the_screen_edge() {
+    use crate::state::Tool;
+    for (tool, from) in [(Tool::Rectangle, [320.0, 180.0]), (Tool::Selection, [600.0, 340.0])] {
+        let (session, _) = viewer_session();
+        let mut rig = AppRig::new(session);
+        rig.app.ui.tool = tool;
+        rig.step(vec![]);
+        let press = rig.at(from);
+        rig.step(vec![Event::PointerMoved(press)]);
+        rig.button(press, PointerButton::Primary, true);
+        rig.step(vec![Event::PointerMoved(press + vec2(14.0, 3.0))]);
+        assert!(rig.step(vec![Event::PointerMoved(pos2(1599.0, press.y))]).is_none(), "{tool:?}: no wrap");
+        rig.button(pos2(1599.0, press.y), PointerButton::Primary, false);
+    }
+}
+
+#[test]
+fn losing_focus_in_the_frame_that_acknowledges_a_wrap_releases_where_the_drag_was_drawn() {
+    let mut s = Scrub::new();
+    s.begin();
+    s.move_to(pos2(799.0, 108.0));
+    let target = *s.warps.last().unwrap();
+    let value = s.value;
+    s.frame(vec![Event::PointerMoved(target), Event::WindowFocused(false)], false);
+    assert_eq!(s.value, value, "the release does not move the value by another monitor width");
+    let drawn = s.ctx.input(|i| i.pointer.latest_pos()).unwrap();
+    assert!(drawn.x > 700.0 && drawn.x < 800.0, "the release is where the drag was drawn: {drawn:?}");
+    s.frame(vec![], true);
+    assert_eq!(s.ctx.input(|i| i.pointer.latest_pos()), Some(target), "the next frame starts from the real pointer");
+}
+
+#[test]
+fn pressing_primary_during_a_wrapped_middle_button_pan_does_not_jump_the_view() {
+    use crate::state::Tool;
+    let (session, _) = viewer_session();
+    let mut rig = AppRig::new(session);
+    rig.app.ui.tool = Tool::Selection;
+    rig.step(vec![]);
+    let press = rig.at([320.0, 180.0]);
+    rig.step(vec![Event::PointerMoved(press)]);
+    rig.button(press, PointerButton::Middle, true);
+    rig.step(vec![Event::PointerMoved(press + vec2(14.0, 3.0))]);
+    rig.step(vec![Event::PointerMoved(press + vec2(40.0, 6.0))]);
+    let target = rig.step(vec![Event::PointerMoved(pos2(1599.0, press.y + 6.0))]).expect("the pan wraps");
+    rig.step(vec![Event::PointerMoved(target)]);
+    rig.step(vec![Event::PointerMoved(target + vec2(30.0, 0.0))]);
+    let before = rig.app.ui.viewer.pan[0];
+    rig.button(target + vec2(30.0, 0.0), PointerButton::Primary, true);
+    let after = rig.app.ui.viewer.pan[0];
+    assert!((after - before).abs() < 1.0, "pressing Primary with Middle held keeps the pan continuous: {before} -> {after}");
+}

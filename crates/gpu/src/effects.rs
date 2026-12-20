@@ -2,18 +2,44 @@
 //! radii, parameter conversions), with the pixel loops as compute kernels.
 
 use effectcraft_effects::{Buf, EffectCtx};
-use effectcraft_geom::{Mat3, vec2};
 use effectcraft_raster::Sampling;
 use effectcraft_render::FxStep;
 
 use crate::context::{Enc, GpuImage, Params};
 use crate::ops;
 
-/// Effects with a GPU implementation (must equal `effectcraft_effects::GPU_EFFECTS`), plus the
-/// expression controls (pass-throughs).
+/// Effects [`apply`] implements (the registry's GPU badges, `effectcraft_effects::is_gpu_effect`,
+/// must match), plus the expression controls (pass-throughs).
 pub fn supports(id: &str) -> bool {
-    effectcraft_effects::GPU_EFFECTS.contains(&id) || id.starts_with("ec.control.")
+    id.starts_with("ec.control.") || DIRECT.contains(&id) || MODULES.iter().any(|(ids, _)| ids.contains(&id))
 }
+
+const DIRECT: &[&str] = effectcraft_effects::gpu_ids::DIRECT;
+
+type FxApply = fn(&mut Enc, &str, &EffectCtx, GBuf) -> Option<GBuf>;
+
+const MODULES: &[(&[&str], FxApply)] = &[
+    (crate::fx_color::IDS, crate::fx_color::apply),
+    (crate::fx_distort::IDS, crate::fx_distort::apply),
+    (crate::fx_generate::IDS, crate::fx_generate::apply),
+    (crate::fx_key::IDS, crate::fx_key::apply),
+    (crate::fx_stylize::IDS, crate::fx_stylize::apply),
+    (crate::fx_noise::IDS, crate::fx_noise::apply),
+    (crate::fx_tone::IDS, crate::fx_tone::apply),
+    (crate::fx_warp::IDS, crate::fx_warp::apply),
+    (crate::fx_extra::IDS, crate::fx_extra::apply),
+    (crate::fx_depth::IDS, crate::fx_depth::apply),
+    (crate::fx_lut::IDS, crate::fx_lut::apply),
+    (crate::fx_sim::IDS, crate::fx_sim::apply),
+    (crate::fx_particles::IDS, crate::fx_particles::apply),
+    (crate::fx_vr::IDS, crate::fx_vr::apply),
+    (crate::fx_light::IDS, crate::fx_light::apply),
+    (crate::fx_transition::IDS, crate::fx_transition::apply),
+    (crate::fx_text::IDS, crate::fx_text::apply),
+    (crate::fx_time::IDS, crate::fx_time::apply),
+    (crate::fx_pixel2::IDS, crate::fx_pixel2::apply),
+    (crate::fx_gen2::IDS, crate::fx_gen2::apply),
+];
 
 /// A layer buffer on the GPU (see [`Buf`]).
 pub(crate) struct GBuf {
@@ -23,12 +49,45 @@ pub(crate) struct GBuf {
 }
 
 impl GBuf {
+    /// [`effectcraft_effects::Buf::cover`] on the device; `None` when it can't hold it.
+    pub fn cover(&mut self, e: &mut Enc, size: [f64; 2]) -> Option<()> {
+        let Some((dx, dy, w, h)) = effectcraft_effects::cover_plan(self.offset, self.scale, size, self.img.width, self.img.height) else { return Some(()) };
+        if !e.g.fits(w, h) {
+            return None;
+        }
+        let out = e.image(w, h);
+        e.copy_into(&self.img, &out, dx, dy);
+        self.img = out;
+        self.offset[0] += dx as f64;
+        self.offset[1] += dy as f64;
+        Some(())
+    }
+
     pub fn to_px(&self, p: [f64; 2]) -> (f64, f64) {
         (p[0] * self.scale + self.offset[0], p[1] * self.scale + self.offset[1])
     }
 
+    /// Buf::pad_sides: grow by transparent pixels (left, top, right, bottom).
+    pub fn pad_sides(&mut self, e: &mut Enc, sides: [u32; 4]) -> Option<()> {
+        let [l, t, r, b] = sides;
+        if l == 0 && t == 0 && r == 0 && b == 0 {
+            return Some(());
+        }
+        let (w, h) = (self.img.width.checked_add(l)?.checked_add(r)?, self.img.height.checked_add(t)?.checked_add(b)?);
+        if !e.g.fits(w, h) {
+            return None;
+        }
+        let out = e.image(w, h);
+        e.copy_into(&self.img, &out, l, t);
+        self.img = out;
+        self.offset[0] += l as f64;
+        self.offset[1] += t as f64;
+        Some(())
+    }
+
     /// Buf::pad: grow by `pad` transparent pixels on every side.
     pub fn pad(&mut self, e: &mut Enc, pad: u32) -> Option<()> {
+        let pad = effectcraft_effects::pad_within_budget(self.img.width, self.img.height, pad);
         if pad == 0 {
             return Some(());
         }
@@ -69,6 +128,7 @@ pub(crate) fn run_chain(e: &mut Enc, chain: &[FxStep], buf: &Buf, levels: Option
     e.take_missing();
     for step in chain {
         b = apply(e, step.spec.id, &step.ctx, b)?;
+        e.mem_gate();
         if e.take_missing() {
             return None;
         }
@@ -106,11 +166,18 @@ pub(crate) struct GpuFx<'e, 'g> {
     e: &'e mut Enc<'g>,
     b: Option<GBuf>,
     levels: Option<f32>,
+    require_resident: bool,
 }
 
 impl<'e, 'g> GpuFx<'e, 'g> {
     pub fn new(e: &'e mut Enc<'g>, img: GpuImage, offset: [f64; 2], scale: f64, levels: Option<f32>) -> Self {
-        GpuFx { e, b: Some(GBuf { img, offset, scale }), levels }
+        GpuFx { e, b: Some(GBuf { img, offset, scale }), levels, require_resident: false }
+    }
+
+    /// The caller can restart on its original CPU buffer if any step declines. Avoid
+    /// downloading an input that is already available there.
+    pub fn require_resident(&mut self) {
+        self.require_resident = true;
     }
 
     /// The result: (image, offset, scale); `None` when a step failed.
@@ -125,7 +192,10 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
         let mut cur = GBuf { img: b.img.clone(), offset: b.offset, scale: b.scale };
         self.e.take_missing();
         for step in steps {
-            let Some(next) = apply(self.e, step.spec.id, &step.ctx, cur) else { return false };
+            let run = |e: &mut Enc| apply(e, step.spec.id, &step.ctx, cur);
+            let next = if self.require_resident { self.e.without_downloads(run) } else { run(self.e) };
+            let Some(next) = next else { return false };
+            self.e.mem_gate();
             // A kernel the device couldn't build: the effects render on the CPU (#613).
             if self.e.take_missing() {
                 return false;
@@ -141,22 +211,36 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
 
     fn cpu(&mut self, f: &mut dyn FnMut(Buf) -> Buf) {
         let Some(b) = self.b.take() else { return };
+        if self.require_resident {
+            // Leave b empty so finish() declines the whole speculative stack.
+            return;
+        }
         let Some(img) = self.e.download(&b.img) else { return };
         let out = f(Buf { img, offset: b.offset, scale: b.scale });
         self.b = self.e.g.upload_image(&out.img).map(|img| GBuf { img, offset: out.offset, scale: out.scale });
     }
 
     /// GBuf::cover, like `pad`: a bigger texture with the old one copied into place, no
-    /// readback. A region the device can't allocate leaves the buffer as it is.
+    /// readback. Decline the stack if the device cannot cover all required pixels.
     fn cover(&mut self, size: [f64; 2]) {
+        let Some(mut b) = self.b.take() else { return };
+        if b.cover(self.e, size).is_some() {
+            self.b = Some(b);
+        }
+    }
+
+    /// [`effectcraft_effects::Buf::align`] on the device: a texture grown left/top, the old one
+    /// copied in. Decline when the device cannot maintain the required phase.
+    fn align(&mut self, size: [f64; 2]) {
         let Some(b) = self.b.take() else { return };
-        let out = match effectcraft_effects::cover_plan(b.offset, b.scale, size, b.img.width, b.img.height) {
-            Some((dx, dy, w, h)) if self.e.g.fits(w, h) => {
-                let img = self.e.image(w, h);
-                self.e.copy_into(&b.img, &img, dx, dy);
-                GBuf { img, offset: [b.offset[0] + dx as f64, b.offset[1] + dy as f64], scale: b.scale }
+        let out = match effectcraft_effects::align_plan(b.offset, b.scale, size, b.img.width, b.img.height) {
+            Some((l, t)) if self.e.g.fits(b.img.width + l, b.img.height + t) => {
+                let img = self.e.image(b.img.width + l, b.img.height + t);
+                self.e.copy_into(&b.img, &img, l, t);
+                GBuf { img, offset: [b.offset[0] + l as f64, b.offset[1] + t as f64], scale: b.scale }
             }
-            _ => b,
+            Some(_) => return,
+            None => b,
         };
         self.b = Some(out);
     }
@@ -182,59 +266,67 @@ fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         "ec.channel.invert" if (4..=11).contains(&ctx.params.e("channel")) => crate::fx_tone::invert(e, ctx, b),
         "ec.noise.fractal" if crate::fx_noise::fractal_extra(ctx) => crate::fx_noise::fractal(e, ctx, b, false),
         _ if id.starts_with("ec.control.") => Some(b),
-        _ if crate::fx_color::IDS.contains(&id) => crate::fx_color::apply(e, id, ctx, b),
-        _ if crate::fx_distort::IDS.contains(&id) => crate::fx_distort::apply(e, id, ctx, b),
-        _ if crate::fx_generate::IDS.contains(&id) => crate::fx_generate::apply(e, id, ctx, b),
-        _ if crate::fx_key::IDS.contains(&id) => crate::fx_key::apply(e, id, ctx, b),
-        _ if crate::fx_stylize::IDS.contains(&id) => crate::fx_stylize::apply(e, id, ctx, b),
-        _ if crate::fx_noise::IDS.contains(&id) => crate::fx_noise::apply(e, id, ctx, b),
-        _ if crate::fx_tone::IDS.contains(&id) => crate::fx_tone::apply(e, id, ctx, b),
-        _ if crate::fx_warp::IDS.contains(&id) => crate::fx_warp::apply(e, id, ctx, b),
-        _ if crate::fx_extra::IDS.contains(&id) => crate::fx_extra::apply(e, id, ctx, b),
-        _ if crate::fx_depth::IDS.contains(&id) => crate::fx_depth::apply(e, id, ctx, b),
-        _ if crate::fx_lut::IDS.contains(&id) => crate::fx_lut::apply(e, id, ctx, b),
-        _ if crate::fx_sim::IDS.contains(&id) => crate::fx_sim::apply(e, id, ctx, b),
-        _ if crate::fx_particles::IDS.contains(&id) => crate::fx_particles::apply(e, id, ctx, b),
-        _ if crate::fx_vr::IDS.contains(&id) => crate::fx_vr::apply(e, id, ctx, b),
-        _ if crate::fx_light::IDS.contains(&id) => crate::fx_light::apply(e, id, ctx, b),
-        _ if crate::fx_transition::IDS.contains(&id) => crate::fx_transition::apply(e, id, ctx, b),
-        _ if crate::fx_text::IDS.contains(&id) => crate::fx_text::apply(e, id, ctx, b),
-        _ if crate::fx_time::IDS.contains(&id) => crate::fx_time::apply(e, id, ctx, b),
-        _ if crate::fx_pixel2::IDS.contains(&id) => crate::fx_pixel2::apply(e, id, ctx, b),
-        _ if crate::fx_gen2::IDS.contains(&id) => crate::fx_gen2::apply(e, id, ctx, b),
-        _ => pointwise(e, id, ctx, b),
+        _ => match MODULES.iter().find(|(ids, _)| ids.contains(&id)) {
+            Some((_, run)) => run(e, id, ctx, b),
+            None => pointwise(e, id, ctx, b),
+        },
     }
 }
 
-// ---------------------------------------------------------------- blurs
-
-/// raster::blur::box_radii.
-pub(crate) fn box_radii(sigma: f64, n: usize) -> Vec<usize> {
-    if sigma <= 0.0 {
-        return vec![0; n];
-    }
-    let w_ideal = (12.0 * sigma * sigma / n as f64 + 1.0).sqrt();
-    let mut wl = w_ideal.floor() as i64;
-    if wl % 2 == 0 {
-        wl -= 1;
-    }
-    let wu = wl + 2;
-    let m_ideal = (12.0 * sigma * sigma - (n as i64 * wl * wl) as f64 - 4.0 * n as f64 * wl as f64 - 3.0 * n as f64) / (-4.0 * wl as f64 - 4.0);
-    let m = m_ideal.round() as i64;
-    (0..n as i64).map(|i| (((if i < m { wl } else { wu }) - 1) / 2).max(0) as usize).collect()
+/// A same-size per-pixel kernel over `src` (the buffer's size).
+pub(crate) fn kernel(e: &mut Enc, entry: &str, p: &Params, src: &GpuImage, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> GpuImage {
+    let out = e.scratch(src.width, src.height);
+    e.pixels(entry, p, src, aux, &out, data);
+    out
 }
+
+/// A same-size per-pixel kernel over the buffer, with an optional aux image.
+pub(crate) fn run(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
+    let out = e.scratch(b.img.width, b.img.height);
+    e.pixels(entry, p, &b.img, aux, &out, data);
+    b.img = out;
+    Some(b)
+}
+
+/// [`run`] with no aux image.
+pub(crate) fn run_no_aux(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
+    let out = e.scratch(b.img.width, b.img.height);
+    e.pixels(entry, p, &b.img, None, &out, data);
+    b.img = out;
+    Some(b)
+}
+
+// blurs
 
 /// Horizontal passes with radii `rx`, then vertical passes with radii `ry` (raster::blur).
 pub(crate) fn box_passes(e: &mut Enc, img: &GpuImage, rx: &[usize], ry: &[usize], repeat: bool) -> GpuImage {
     let mut cur = img.clone();
     let passes = rx.iter().map(|&r| (false, r)).chain(ry.iter().map(|&r| (true, r))).filter(|p| p.1 > 0);
     for (vertical, r) in passes {
-        let block = if vertical { (4 * r).clamp(32, 256) } else { 256 } as u32;
+        // Vertical sums restart every `block` rows as the CPU's do; a row is one running sum, as
+        // on the CPU (restarting it rounds differently). A radius that reaches past the whole
+        // column without Repeat Edge Pixels starts every block from the same sum, the column's,
+        // and the sum never changes inside it, so one block gives the same pixels without
+        // re-summing the column once per block (#3460's padded 4096-row buffer at Blurriness
+        // 30000 was 16 times the work, and slow enough on software Vulkan to time the readback out).
+        let block = if !vertical {
+            cur.width.max(1)
+        } else if !repeat && r + 1 >= cur.height as usize {
+            cur.height.max(1)
+        } else {
+            (4 * r).clamp(32, 256) as u32
+        };
         let (lines, n) = if vertical { (cur.width, cur.height) } else { (cur.height, cur.width) };
         let mut p = Params::default();
         p.u[0] = [r as u32, repeat as u32, block, 0];
         let out = e.scratch(cur.width, cur.height);
-        e.dispatch(if vertical { "box_v" } else { "box_h" }, &p, &cur, None, &out, None, (lines.div_ceil(64), n.div_ceil(block)));
+        e.dispatch(
+            if vertical { "box_v" } else { "box_h" },
+            &p,
+            crate::context::KernelImages { src: &cur, aux: None, out: &out },
+            None,
+            (lines.div_ceil(64), n.div_ceil(block)),
+        );
         cur = out;
     }
     cur
@@ -242,17 +334,50 @@ pub(crate) fn box_passes(e: &mut Enc, img: &GpuImage, rx: &[usize], ry: &[usize]
 
 /// raster::gaussian_blur (3 box passes per axis).
 pub(crate) fn gaussian_blur(e: &mut Enc, img: &GpuImage, sx: f64, sy: f64, repeat: bool) -> GpuImage {
-    let rx = if sx > 0.05 { box_radii(sx, 3) } else { vec![] };
-    let ry = if sy > 0.05 { box_radii(sy, 3) } else { vec![] };
+    let rx = if sx > 0.05 { effectcraft_raster::blur::box_radii(sx, 3) } else { vec![] };
+    let ry = if sy > 0.05 { effectcraft_raster::blur::box_radii(sy, 3) } else { vec![] };
     box_passes(e, img, &rx, &ry, repeat)
 }
 
-fn dims_xy(dim: u32) -> (f64, f64) {
+pub(crate) fn dims_xy(dim: u32) -> (f64, f64) {
     match dim {
         1 => (1.0, 0.0),
         2 => (0.0, 1.0),
         _ => (1.0, 1.0),
     }
+}
+
+pub(crate) fn f4(v: [f64; 4]) -> [f32; 4] {
+    v.map(|x| x as f32)
+}
+
+/// Small Gaussian Blur uses the sampled kernel from raster::blur::gauss_pass (#1939).
+/// Normalize in f64 before packing the uniform. Other effects intentionally use box passes.
+fn sampled_gaussian(e: &mut Enc, img: &GpuImage, sx: f64, sy: f64, repeat: bool) -> Option<GpuImage> {
+    let mut cur = img.clone();
+    for (horizontal, sigma) in [(true, sx), (false, sy)] {
+        if sigma.is_nan() || sigma <= 1e-3 {
+            continue;
+        }
+        let radius = (sigma * 3.0).ceil() as i32;
+        // The CPU cutoff is sigma < 3. Decline if a future cutoff exceeds this tap budget.
+        if radius > 9 || !e.g.has_kernel("gaussian_sampled") {
+            return None;
+        }
+        let mut taps = [0.0_f64; 19];
+        let taps = &mut taps[..(2 * radius + 1) as usize];
+        for (tap, i) in taps.iter_mut().zip(-radius..=radius) {
+            *tap = (-f64::from(i * i) / (2.0 * sigma * sigma)).exp();
+        }
+        let sum: f64 = taps.iter().sum();
+        let mut p = Params::default();
+        p.u[0] = [horizontal as u32, repeat as u32, radius as u32, 0];
+        for (dst, tap) in p.f.iter_mut().flatten().zip(taps.iter()) {
+            *dst = (tap / sum) as f32;
+        }
+        cur = kernel(e, "gaussian_sampled", &p, &cur, None, None);
+    }
+    Some(cur)
 }
 
 fn gaussian(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
@@ -264,13 +389,26 @@ fn gaussian(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let repeat = ctx.params.b("repeatEdge");
     if !repeat && !ctx.adjustment {
         b.pad(e, (s * 3.0).ceil() as u32)?;
+    } else if repeat && !ctx.adjustment {
+        // The edge it repeats is the layer's, not the painted content's (#1205).
+        b.cover(e, ctx.layer_size)?;
     }
-    b.img = gaussian_blur(e, &b.img, s * kx, s * ky, repeat || ctx.adjustment);
+    let (sx, sy) = (s * kx, s * ky);
+    b.img = if effectcraft_raster::gaussian_is_exact(sx, sy) {
+        sampled_gaussian(e, &b.img, sx, sy, repeat || ctx.adjustment)?
+    } else {
+        gaussian_blur(e, &b.img, sx, sy, repeat || ctx.adjustment)
+    };
     Some(b)
 }
 
 fn box_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
-    let r = (ctx.params.f("radius") * b.scale).round().max(0.0) as usize;
+    let radius = (ctx.params.f("radius") * b.scale).max(0.0);
+    // Fractional radii blend two integer radii on the CPU (#1939).
+    if radius - radius.floor() >= 1e-4 {
+        return None;
+    }
+    let r = radius.floor() as usize;
     if r == 0 {
         return Some(b);
     }
@@ -279,6 +417,9 @@ fn box_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let repeat = ctx.params.b("repeatEdge");
     if !repeat && !ctx.adjustment {
         b.pad(e, (r * it) as u32 + 1)?;
+    } else if repeat && !ctx.adjustment {
+        // The edge it repeats is the layer's, not the painted content's (#1205).
+        b.cover(e, ctx.layer_size)?;
     }
     b.img = box_passes(e, &b.img, &vec![r * kx as usize; it], &vec![r * ky as usize; it], repeat || ctx.adjustment);
     Some(b)
@@ -324,10 +465,11 @@ fn glow(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     p.f[2] = cb;
     let bright = e.image(b.img.width, b.img.height);
     e.pixels("glow_bright", &p, &b.img, None, &bright, None);
-    let s = (radius / 2.0).max(0.5);
+    let s = effectcraft_effects::glow_sigma(radius);
     let blurred = gaussian_blur(e, &bright, s * kx, s * ky, false);
     let mut p = Params::default();
     p.u[0][0] = ctx.params.e("operation").min(2);
+    p.u[0][1] = (ctx.params.e("based") == 0) as u32;
     p.f[0][0] = intensity;
     let out = e.scratch(b.img.width, b.img.height);
     e.pixels("glow_combine", &p, &b.img, Some(&blurred), &out, None);
@@ -342,8 +484,12 @@ fn drop_shadow(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let dist = ctx.params.f("distance") * b.scale;
     let soft = ctx.params.f("softness") * b.scale;
     let only = ctx.params.b("shadowOnly");
-    let pad = (dist + soft * 1.5).ceil() as u32 + 2;
+    let pad = effectcraft_effects::drop_shadow_pad(dist, soft);
     if !ctx.adjustment {
+        // A margin cut to the pixel budget: the CPU blurs on past the buffer's edge (#3464).
+        if soft > 0.0 && effectcraft_effects::pad_within_budget(b.img.width, b.img.height, pad) < pad {
+            return None;
+        }
         b.pad(e, pad)?;
     }
     let (dx, dy) = (dir.sin() * dist, -dir.cos() * dist);
@@ -369,26 +515,24 @@ fn transform(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     if ctx.env.host.is_some() && effectcraft_effects::transform_shutter(ctx).is_some() {
         return None;
     }
-    let anchor = b.to_px(ctx.params.v2("anchor"));
-    let pos = b.to_px(ctx.params.v2("position"));
-    let sh = ctx.params.f("scaleHeight");
-    let sw = if ctx.params.b("uniform") { sh } else { ctx.params.f("scaleWidth") };
     let opacity = ctx.params.f("opacity") as f32 / 100.0;
-    let m = Mat3::translate(vec2(pos.0, pos.1))
-        * Mat3::rotate_deg(ctx.params.f("rotation"))
-        * Mat3::skew_deg(ctx.params.f("skew"), ctx.params.f("skewAxis"))
-        * Mat3::scale(vec2(sw / 100.0, sh / 100.0))
-        * Mat3::translate(vec2(-anchor.0, -anchor.1));
+    // As distort::transform: After Effects' matrix, drawn outside the layer's bounds.
+    if !ctx.adjustment {
+        let m = effectcraft_effects::transform_matrix_px(ctx.params, |p| b.to_px(p));
+        let sides = effectcraft_effects::transform_grow(&[m], b.img.width, b.img.height);
+        b.pad_sides(e, sides)?;
+    }
+    let m = effectcraft_effects::transform_matrix_px(ctx.params, |p| b.to_px(p));
     let sampling = if ctx.params.e("sampling") == 1 { Sampling::Bicubic } else { Sampling::Bilinear };
     let empty = e.image(b.img.width, b.img.height);
-    b.img = ops::warp(e, &empty, &b.img, &m, sampling, effectcraft_color::BlendMode::Normal, opacity, 0, None);
+    b.img = ops::warp(e, &empty, &b.img, &m, ops::WarpOptions { sampling, mode: effectcraft_color::BlendMode::Normal, opacity, seed: 0 }, None);
     Some(b)
 }
 
-// ---------------------------------------------------------------- per-pixel
+// per-pixel
 
 fn curves(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
-    let parsed = ["rgb", "red", "green", "blue", "alpha"].map(|id| effectcraft_effects::Curve::parse(ctx.params.s(id)));
+    let parsed = ["rgb", "red", "green", "blue", "alpha"].map(|id| effectcraft_effects::Curve::parse_natural(ctx.params.s(id)));
     if parsed.iter().all(Option::is_none) {
         return Some(b);
     }
@@ -414,8 +558,14 @@ fn curves(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     Some(GBuf { img: out, ..b })
 }
 
-fn rgb(c: [f32; 4]) -> [f32; 4] {
+pub(crate) fn rgb(c: [f32; 4]) -> [f32; 4] {
     [c[0], c[1], c[2], 0.0]
+}
+
+pub(crate) fn op(code: u32) -> Params {
+    let mut p = Params::default();
+    p.u[0][0] = code;
+    p
 }
 
 fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -525,13 +675,23 @@ fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             let (ox, oy) = b.to_px(pr.v2("transform/offset"));
             let s = f("transform/scale");
             let (sw, sh) = if pr.b("transform/uniformScaling") { (s, s) } else { (f("transform/scaleWidth"), f("transform/scaleHeight")) };
-            let sub = (f("subSettings/subScaling") / 100.0).clamp(0.1, 1.0);
+            let sub = effectcraft_effects::sub_scaling_ratio(f("subSettings/subScaling"));
             p.u[0] = [10, kind, octaves.ceil() as u32, f("evolutionOptions/seed") as u32 ^ 0x51ed];
             p.u[1] = [pr.b("invert") as u32, pr.e("overflow"), mode, 0];
-            p.f[0] = [f("contrast") as f32 / 100.0, f("brightness") as f32 / 100.0, (sw * b.scale).max(1.0) as f32, (octaves - octaves.floor()) as f32];
-            p.f[1] = [ox as f32, oy as f32, sr, cr];
-            p.f[2] = [f("evolution") as f32 / 360.0, f("blend") as f32 / 100.0, (f("opacity") as f32 / 100.0).clamp(0.0, 1.0), (sh * b.scale).max(1.0) as f32];
-            p.f[3] = [(f("subSettings/subInfluence") as f32 / 100.0).clamp(0.0, 1.0), 1.0 / sub as f32, 0.0, 0.0];
+            p.f[0] = [
+                f("contrast") as f32 / 100.0,
+                f("brightness") as f32 / 100.0,
+                (sw * effectcraft_effects::NOISE_CELL * b.scale).max(1.0) as f32,
+                (octaves - octaves.floor()) as f32,
+            ];
+            p.f[1] = [effectcraft_effects::noise_offset_px(ox), effectcraft_effects::noise_offset_px(oy), sr, cr];
+            p.f[2] = [
+                f("evolution") as f32 / 360.0,
+                f("blend") as f32 / 100.0,
+                (f("opacity") as f32 / 100.0).clamp(0.0, 1.0),
+                (sh * effectcraft_effects::NOISE_CELL * b.scale).max(1.0) as f32,
+            ];
+            p.f[3] = [(f("subSettings/subInfluence") as f32 / 100.0).clamp(0.0, 1.0), 1.0 / sub as f32, effectcraft_effects::OCTAVE_SCALE_MAX, 0.0];
         }
         _ => return None,
     }

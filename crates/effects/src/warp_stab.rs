@@ -36,6 +36,7 @@ use effectcraft_track::Homography;
 use effectcraft_track::stabilize::{Framing, Method, Plan, Ripple, StabResult, StabSettings, WarpAnalysis, plan};
 use rayon::prelude::*;
 
+use crate::util::{b, e, f, s};
 use crate::{Buf, EffectCtx, EffectSpec, Params, num, p, popup, slider};
 
 /// The effect's id.
@@ -55,6 +56,8 @@ pub const GROUPS: &[(&str, &str)] = &[
 ];
 
 pub const RESULTS: [&str; 2] = ["Smooth Motion", "No Motion"];
+/// Objective: stabilize this layer, or apply this layer's analysis to the Target Layer.
+pub const OBJECTIVES: [&str; 2] = ["Stabilize This Layer", "Stabilize Target Layer"];
 pub const METHODS: [&str; 4] = ["Position", "Position, Scale, Rotation", "Perspective", "Subspace Warp"];
 pub const FRAMINGS: [&str; 4] = ["Stabilize Only", "Stabilize, Crop", "Stabilize, Crop, Auto-scale", "Stabilize, Synthesize Edges"];
 
@@ -73,6 +76,7 @@ pub fn specs() -> Vec<EffectSpec> {
             p("borders/autoScale/actionSafeMargin", "Action-safe Margin", num(0.0), slider(0.0, 45.0, 0.0, 20.0, 0)),
             p("borders/additionalScale", "Additional Scale", num(100.0), slider(1.0, 1000.0, 50.0, 150.0, 0)),
             p("advanced/detailedAnalysis", "Detailed Analysis", Value::Bool(false), ParamUi::Checkbox),
+            p("advanced/fastAnalysis", "Fast Analysis", Value::Bool(false), ParamUi::Checkbox),
             p("advanced/rollingShutterRipple", "Rolling Shutter Ripple", Value::Enum(0), popup(&["Automatic Reduction", "Enhanced Reduction"])),
             p("advanced/cropLessSmoothMore", "Crop Less <-> Smooth More", num(50.0), slider(0.0, 100.0, 0.0, 100.0, 0)),
             p("advanced/synthesizeInputRange", "Synthesis Input Range (seconds)", num(1.0), slider(0.0, 10.0, 0.0, 5.0, 2)),
@@ -81,9 +85,12 @@ pub fn specs() -> Vec<EffectSpec> {
             p("advanced/edgeCropping/top", "Top", num(0.0), slider(0.0, 1000.0, 0.0, 50.0, 0)),
             p("advanced/edgeCropping/right", "Right", num(0.0), slider(0.0, 1000.0, 0.0, 50.0, 0)),
             p("advanced/edgeCropping/bottom", "Bottom", num(0.0), slider(0.0, 1000.0, 0.0, 50.0, 0)),
+            p("advanced/objective", "Objective", Value::Enum(0), popup(&OBJECTIVES)),
+            p("advanced/targetLayer", "Target Layer", Value::Layer(None), ParamUi::Layer),
             p("advanced/hideWarningBanner", "Hide Warning Banner", Value::Bool(false), ParamUi::Checkbox),
             p("advanced/showTrackPoints", "Show Track Points", Value::Bool(false), ParamUi::Checkbox),
             p("advanced/trackPointSize", "Track Point Size", num(100.0), slider(0.0, 1000.0, 0.0, 200.0, 0)),
+            p("advanced/autoDeletePoints", "Auto-delete Points Across Time", Value::Bool(false), ParamUi::Checkbox),
             p(ANALYSIS, "Analysis", Value::Str(String::new()), ParamUi::Hidden),
             p(ANALYSIS_KEY, "Analysis Key", Value::Str(String::new()), ParamUi::Hidden),
         ],
@@ -106,22 +113,6 @@ pub fn param<'a>(params: &'a Params, id: &str) -> Option<&'a Value> {
         pre = params.group(&pre, g)?;
     }
     params.get(&format!("{pre}{last}"))
-}
-
-fn f(params: &Params, id: &str) -> f64 {
-    param(params, id).map(Value::as_f64).unwrap_or(0.0)
-}
-fn e(params: &Params, id: &str) -> u32 {
-    param(params, id).map(Value::as_enum).unwrap_or(0)
-}
-fn b(params: &Params, id: &str) -> bool {
-    param(params, id).map(Value::as_bool).unwrap_or(false)
-}
-fn s<'a>(params: &'a Params, id: &str) -> &'a str {
-    match param(params, id) {
-        Some(Value::Str(s)) => s,
-        _ => "",
-    }
 }
 
 /// Stabilization settings from the instance's parameters (`fps`: the analysis' frame rate).
@@ -152,15 +143,6 @@ pub fn settings(params: &Params, fps: f64) -> StabSettings {
     }
 }
 
-fn fnv(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in bytes {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
 struct KeyHasher(u64);
 impl Hasher for KeyHasher {
     fn finish(&self) -> u64 {
@@ -183,24 +165,12 @@ fn settings_key(s: &StabSettings) -> u64 {
     h.finish()
 }
 
-type AnalysisCache = Mutex<HashMap<u64, Arc<WarpAnalysis>>>;
 type PlanCache = Mutex<HashMap<(u64, u64), Arc<Plan>>>;
 
-/// Parsed analyses by content hash (parsing a long clip's JSON every frame would dominate).
+/// Parsed analyses and their content keys; cache hits compare source text without rehashing.
 fn analysis_cached(json: &str) -> Option<(u64, Arc<WarpAnalysis>)> {
-    static C: OnceLock<AnalysisCache> = OnceLock::new();
-    let key = fnv(json.as_bytes());
-    let c = C.get_or_init(Default::default);
-    if let Some(a) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return Some((key, a.clone()));
-    }
-    let a = Arc::new(WarpAnalysis::from_json(json)?);
-    let mut m = c.lock().unwrap_or_else(|e| e.into_inner());
-    if m.len() > 8 {
-        m.clear();
-    }
-    m.insert(key, a.clone());
-    Some((key, a))
+    static C: crate::analysis_cache::AnalysisCache<WarpAnalysis> = crate::analysis_cache::AnalysisCache::new();
+    C.get(json, WarpAnalysis::from_json)
 }
 
 fn plans() -> &'static PlanCache {
@@ -221,6 +191,19 @@ fn plan_cached(akey: u64, a: &WarpAnalysis, s: &StabSettings) -> Arc<Plan> {
     }
     m.insert(key, p.clone());
     p
+}
+
+/// Validate and cache the default stabilization plan after analysis. Use the serialized
+/// analysis so the cached plan has exactly the same inputs as the first render, including
+/// any floating-point round trip through JSON. Other settings still get their own plan.
+pub fn prepare_default_plan(json: &str) -> bool {
+    let Some((key, a)) = analysis_cached(json) else { return false };
+    if a.is_empty() {
+        return false;
+    }
+    let fps = if a.frame_duration > 0.0 { 1.0 / a.frame_duration } else { 30.0 };
+    let p = plan_cached(key, &a, &StabSettings { fps, ..Default::default() });
+    p.warps.len() == a.frames.len() && p.warps.iter().all(|h| h.0.iter().flatten().all(|v| v.is_finite()))
 }
 
 /// The stored analysis of an instance (`None` when not analysed).
@@ -294,7 +277,7 @@ pub fn store_summary(key: [u64; 2], summary: PlanSummary) {
 }
 
 fn keep_summary(key: (u64, u64), summary: Arc<PlanSummary>) {
-    let mut m = summaries().lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = summaries().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if m.len() > 32 {
         m.clear();
     }
@@ -305,7 +288,7 @@ fn keep_summary(key: (u64, u64), summary: Arc<PlanSummary>) {
 /// cached (seconds for a long Subspace Warp clip). `None` when not analysed.
 pub fn summary(params: &Params) -> Option<([u64; 2], Arc<PlanSummary>)> {
     let (key, a, st) = plan_key(params)?;
-    let cached = summaries().lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+    let cached = summaries().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).cloned();
     let sum = match cached {
         Some(s) => s,
         None => {
@@ -333,7 +316,7 @@ pub fn summary_at(params: &Params, time: f64) -> Option<(usize, Arc<PlanSummary>
 pub fn cached_summary_at(params: &Params, time: f64) -> Option<(usize, Arc<PlanSummary>)> {
     let (key, a, _) = plan_key(params)?;
     let k = a.frame_at(time)?;
-    let sum = summaries().lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+    let sum = summaries().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).cloned();
     let sum = match sum {
         Some(s) => s,
         None => {
@@ -392,7 +375,27 @@ fn render(ctx: &EffectCtx, buf: Buf) -> Buf {
         None => inv.apply(p),
     };
     let (ow, oh) = (((size[0] * sc).ceil() as u32).max(1), ((size[1] * sc).ceil() as u32).max(1));
-    let synth = matches!(settings(ctx.params, 30.0).framing, Framing::SynthesizeEdges);
+    // Objective: Stabilize Target Layer warps the Target Layer's frame by this layer's analysis
+    // (a layer shot alongside it, or a matching overlay); without a target the layer itself is
+    // stabilized. The target is stretched over this layer's frame (so a proxy or a copy at
+    // another resolution lines up with the analysis) and resampled on a grid covering the whole
+    // frame: this layer's own buffer may cover only part of it.
+    let target: Option<Buf> = (e(ctx.params, "advanced/objective") == 1)
+        .then(|| {
+            let lid = param(ctx.params, "advanced/targetLayer").and_then(Value::as_layer)?;
+            let host = ctx.env.host?;
+            // The target's Source choice (Source / Masks / Effects & Masks, the default).
+            let o = match param(ctx.params, &crate::layer_source_id("advanced/targetLayer")).map(Value::as_enum) {
+                Some(0) => host.layer(lid, false),
+                Some(1) => host.layer_masks(lid),
+                _ => host.layer(lid, true),
+            }?;
+            let grid = Buf { img: Image { width: ow, height: oh, data: vec![] }, offset: [0.0; 2], scale: sc };
+            Some(Buf { img: crate::util::fit_layer(ctx, &grid, &o, true), offset: grid.offset, scale: grid.scale })
+        })
+        .flatten();
+    // Synthesized edges come from this layer's own neighbouring frames.
+    let synth = target.is_none() && matches!(settings(ctx.params, 30.0).framing, Framing::SynthesizeEdges);
     let crop = [
         f(ctx.params, "advanced/edgeCropping/left").max(0.0),
         f(ctx.params, "advanced/edgeCropping/top").max(0.0),
@@ -401,7 +404,7 @@ fn render(ctx: &EffectCtx, buf: Buf) -> Buf {
     ];
     let valid = if synth { crop } else { [0.0, 0.0, size[0], size[1]] };
     let feather = if synth { f(ctx.params, "advanced/synthesizeEdgeFeather").max(0.0) } else { 0.0 };
-    let src = &buf;
+    let src = target.as_ref().unwrap_or(&buf);
     // Inside the frame, edge pixels extend to the frame's edge; outside it is transparent.
     let sample = |b: &Buf, q: [f64; 2]| {
         if q[0] < 0.0 || q[1] < 0.0 || q[0] > size[0] || q[1] > size[1] {
@@ -445,19 +448,34 @@ fn render(ctx: &EffectCtx, buf: Buf) -> Buf {
             }
         }
         if !local.is_empty() {
-            let mut n = need_m.lock().unwrap_or_else(|e| e.into_inner());
+            let mut n = need_m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             for (x, w) in local {
                 n[y * ow as usize + x] = w;
             }
         }
     });
-    let need = need_m.into_inner().unwrap_or_else(|e| e.into_inner());
+    let need = need_m.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     if synth && need.iter().any(|w| *w > 0.0) {
-        synthesize(ctx, &a, k, &src_of, &crop, sc, &mut out, &need);
+        synthesize(ctx, &a, k, &SynthesisGrid { src_of: &src_of, crop: &crop, scale: sc }, &mut out, &need);
     }
     if b(ctx.params, "advanced/showTrackPoints") {
         let r = (2.5 * f(ctx.params, "advanced/trackPointSize") / 100.0 * sc).max(0.5);
+        // Auto-delete Points Across Time: keep only features that reappear (where the analysed
+        // motion puts them) in the previous or the next frame.
+        let persists = |q: &[f32; 2]| {
+            let p = [q[0] as f64, q[1] as f64];
+            [k.wrapping_sub(1), k + 1].into_iter().any(|j| {
+                a.frames.get(j).is_some_and(|fr| {
+                    let m = motion_between(&a, k, j).apply(p);
+                    fr.points.iter().any(|r| (r[0] as f64 - m[0]).hypot(r[1] as f64 - m[1]) <= 3.0)
+                })
+            })
+        };
+        let auto_delete = b(ctx.params, "advanced/autoDeletePoints");
         for q in &a.frames[k].points {
+            if auto_delete && !persists(q) {
+                continue;
+            }
             let Some(o) = pl.output_of(k, [q[0] as f64, q[1] as f64]) else { continue };
             dot(&mut out, [o[0] * sc, o[1] * sc], r, [0.25, 0.75, 1.0, 1.0]);
         }
@@ -465,19 +483,16 @@ fn render(ctx: &EffectCtx, buf: Buf) -> Buf {
     Buf { img: out, offset: [0.0; 2], scale: sc }
 }
 
-/// Fill the pixels flagged in `need` (weight = how much synthesized content they take) from
-/// neighbouring frames, nearest first.
-#[allow(clippy::too_many_arguments)]
-fn synthesize(
-    ctx: &EffectCtx,
-    a: &WarpAnalysis,
-    k: usize,
-    src_of: &(dyn Fn([f64; 2]) -> [f64; 2] + Sync),
-    crop: &[f64; 4],
-    sc: f64,
-    out: &mut Image,
-    need: &[f32],
-) {
+/// Maps an output sample into the uncropped source grid shared by neighbouring frames.
+struct SynthesisGrid<'a> {
+    src_of: &'a (dyn Fn([f64; 2]) -> [f64; 2] + Sync),
+    crop: &'a [f64; 4],
+    scale: f64,
+}
+
+/// Fill the pixels flagged in `need` from neighbouring frames, nearest first.
+fn synthesize(ctx: &EffectCtx, a: &WarpAnalysis, k: usize, grid: &SynthesisGrid<'_>, out: &mut Image, need: &[f32]) {
+    let SynthesisGrid { src_of, crop, scale: sc } = *grid;
     let Some(host) = ctx.env.host else { return };
     let n = a.frames.len();
     let range = ((f(ctx.params, "advanced/synthesizeInputRange").max(0.0) / a.frame_duration.max(1e-6)).round() as usize).min(60);
@@ -534,6 +549,7 @@ fn dot(img: &mut Image, c: [f64; 2], r: f64, col: Px) {
 mod tests {
     use super::*;
     use crate::EffectEnv;
+    use crate::analysis_cache::fnv;
     use effectcraft_track::stabilize::FrameMotion;
 
     fn analysis_json(n: usize, w: f64, h: f64, shift: impl Fn(usize) -> [f64; 2]) -> String {
@@ -602,6 +618,138 @@ mod tests {
         let img = frame([10.0, 10.0]);
         let ctx = EffectCtx { params: &ps, time: 0.0, layer_size: [64.0, 48.0], seed: 1, adjustment: false, env: EffectEnv::default() };
         assert_eq!(render(&ctx, Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }).img.data, img.data);
+    }
+
+    #[test]
+    fn prepared_default_plan_preserves_first_render_and_is_reused() {
+        let json = analysis_json(25, 64.0, 48.0, |k| [((k * 7) % 5) as f64 - 2.0, k as f64 * 0.1]);
+        let mut a = WarpAnalysis::from_json(&json).unwrap();
+        a.start = 0.012345678901234567;
+        a.tracks = (0..24)
+            .map(|id| effectcraft_track::camtrack::Track2D {
+                id,
+                start: 0,
+                pts: (0..25).map(|k| [8.0 + (id % 6) as f32 * 8.0 + ((k * 7) % 5) as f32, 8.0 + (id / 6) as f32 * 8.0 + k as f32 * 0.1]).collect(),
+            })
+            .collect();
+        let json = a.to_json();
+        let ps = params(&json, 2, 0);
+        let ctx = EffectCtx { params: &ps, time: a.start, layer_size: a.size, seed: 1, adjustment: false, env: EffectEnv::default() };
+        let input = Buf { img: frame([30.0, 22.0]), offset: [0.0; 2], scale: 1.0 };
+        // Original flow: validate, discard the plan, then render from the stored analysis.
+        let _discarded = plan(&a, &StabSettings { fps: 25.0, ..Default::default() });
+        let before = render(&ctx, input.clone());
+        let key = (fnv(json.as_bytes()), settings_key(&settings(&ps, 25.0)));
+        plans().lock().unwrap().remove(&key);
+        assert!(prepare_default_plan(&json));
+        let prepared = plans().lock().unwrap().get(&key).unwrap().clone();
+        assert!(!prepared.meshes.is_empty(), "exercise the Subspace Warp plan");
+        let after = render(&ctx, input);
+        let (_, _, rendered) = plan_at(&ps, a.start).unwrap();
+        assert!(Arc::ptr_eq(&prepared, &rendered));
+        assert_eq!(before.offset, after.offset);
+        assert_eq!(before.scale.to_bits(), after.scale.to_bits());
+        for (a, b) in before.img.data.iter().flatten().zip(after.img.data.iter().flatten()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        assert!(!prepare_default_plan("invalid"));
+        assert!(!prepare_default_plan(&WarpAnalysis::default().to_json()));
+    }
+
+    #[test]
+    fn changing_analysis_changes_the_plan_key() {
+        let json = analysis_json(10, 64.0, 48.0, |k| [k as f64 * 0.1, 0.0]);
+        let mut ps = params(&json, 2, 0);
+        let before = summary_key(&ps).unwrap();
+        assert_eq!(before[0], fnv(json.as_bytes()));
+        let mut a = WarpAnalysis::from_json(&json).unwrap();
+        a.start = 1.0;
+        ps.values.insert(ANALYSIS.into(), Value::Str(a.to_json()));
+        let after = summary_key(&ps).unwrap();
+        assert_ne!(before[0], after[0]);
+        assert_eq!(before[1], after[1]);
+        assert_eq!(*analysis(&ps).unwrap(), a);
+        ps.values.insert(ANALYSIS.into(), Value::Str(json));
+        assert_eq!(summary_key(&ps).unwrap(), before);
+        ps.values.insert(ANALYSIS.into(), Value::Str(String::new()));
+        assert!(analysis(&ps).is_none());
+    }
+
+    /// A Target Layer: red on the left half of the frame, green on the right.
+    struct Target;
+    impl crate::EffectHost for Target {
+        fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
+            let img = crate::util::gen_image(64, 48, |x, _| if x < 32 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0, 1.0] });
+            Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [64.0, 48.0] })
+        }
+        fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+            None
+        }
+    }
+
+    /// A Target Layer whose source is red, its masked source blue and its effects' output green.
+    struct Sourced;
+    impl crate::EffectHost for Sourced {
+        fn layer(&self, _: u64, effects: bool) -> Option<crate::LayerPixels> {
+            let img = Image::filled(64, 48, if effects { [0.0, 1.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0, 1.0] });
+            Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [64.0, 48.0] })
+        }
+        fn layer_masks(&self, _: u64) -> Option<crate::LayerPixels> {
+            let img = Image::filled(64, 48, [0.0, 0.0, 1.0, 1.0]);
+            Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [64.0, 48.0] })
+        }
+        fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+            None
+        }
+    }
+
+    #[test]
+    fn stabilize_target_layer_follows_its_source_choice() {
+        let json = analysis_json(10, 64.0, 48.0, |_| [0.0, 0.0]);
+        let host = Sourced;
+        for (choice, want) in [(None, [0.0, 1.0, 0.0, 1.0]), (Some(0), [1.0, 0.0, 0.0, 1.0]), (Some(1), [0.0, 0.0, 1.0, 1.0]), (Some(2), [0.0, 1.0, 0.0, 1.0])]
+        {
+            let mut ps = params(&json, 0, 1);
+            ps.values.insert("advanced/objective".into(), Value::Enum(1));
+            ps.values.insert("advanced/targetLayer".into(), Value::Layer(Some(7)));
+            if let Some(c) = choice {
+                ps.values.insert(crate::layer_source_id("advanced/targetLayer"), Value::Enum(c));
+            }
+            let ctx = EffectCtx {
+                params: &ps,
+                time: 2.0 / 25.0,
+                layer_size: [64.0, 48.0],
+                seed: 1,
+                adjustment: false,
+                env: EffectEnv { host: Some(&host), ..Default::default() },
+            };
+            let out = render(&ctx, Buf { img: Image::filled(64, 48, [0.0, 0.0, 0.0, 1.0]), offset: [0.0; 2], scale: 1.0 });
+            let p = out.img.get(32, 24);
+            assert!(p.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4), "{choice:?}: {p:?}");
+        }
+    }
+
+    #[test]
+    fn stabilize_target_layer_covers_the_whole_frame() {
+        let json = analysis_json(10, 64.0, 48.0, |_| [0.0, 0.0]);
+        let mut ps = params(&json, 0, 1);
+        ps.values.insert("advanced/objective".into(), Value::Enum(1));
+        ps.values.insert("advanced/targetLayer".into(), Value::Layer(Some(7)));
+        let host = Target;
+        let ctx = EffectCtx {
+            params: &ps,
+            time: 2.0 / 25.0,
+            layer_size: [64.0, 48.0],
+            seed: 1,
+            adjustment: false,
+            env: EffectEnv { host: Some(&host), ..Default::default() },
+        };
+        // This layer's buffer covers only the left half of its frame (its content's bounds).
+        let out = render(&ctx, Buf { img: Image::filled(32, 48, [0.0, 0.0, 0.0, 1.0]), offset: [0.0; 2], scale: 1.0 });
+        assert_eq!((out.img.width, out.img.height), (64, 48));
+        let (l, r) = (out.img.get(10, 24), out.img.get(50, 24));
+        assert!(l[0] > 0.99 && l[1] < 0.01, "left {l:?}");
+        assert!(r[1] > 0.99 && r[0] < 0.01, "the target's right half shows: {r:?}");
     }
 
     #[test]
