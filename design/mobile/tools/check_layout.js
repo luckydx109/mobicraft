@@ -16,6 +16,18 @@ const STATES = {
   speed: () => { ui.sel = comp().layers.find((l) => l.type === 'video').id; ui.panel = 'speed'; A.editor(); },
   browse: () => { tour('effects'); ui.cat = 'Blur & Sharpen'; A.fxbrowse(); },
 };
+for (const k of ['map', 'chart', 'camera', 'pen']) STATES['tool ' + k] = new Function(`demo('${k}')`);
+STATES['tool camera focus'] = () => { demo('camera'); sel().dof = true; draw(); };
+STATES['tool counter'] = () => { tour('text'); sel().counter = true; sel().path = comp().layers.find((l) => l.type === 'shape').id; draw(); sel().counter = false; sel().path = null; };
+STATES['tool gradient'] = () => { ui.panel = 'shape'; ui.sel = comp().layers.find((l) => l.type === 'shape').id; A.editor(); sel().paint = 'linear'; draw(); };
+STATES['tool many'] = () => { A.editor(); A.manyon(titleLayer().id); A.manyall(); };
+STATES['tool mask pen'] = () => { tour('mask'); A.penmask(); };
+STATES['sheet prop'] = () => { tour('transform'); A.prop('rot'); };
+STATES['sheet link'] = () => { tour('transform'); A.prop('rot'); A.sheet('link'); };
+STATES['sheet focuson'] = () => { demo('camera'); A.all3d(); A.sheet('focuson'); };
+STATES['sheet missing'] = () => { A.editor(); A.sheet('missing'); };
+for (const p of ['templates', 'backups']) STATES['page ' + p] = new Function(`ui.sheet = null; A.page('${p}')`);
+STATES['page export mov'] = () => { A.page('export'); A.ex('fmt', 'MOV (ProRes)'); };
 for (const p of PANELS) STATES['panel ' + p] ??= new Function(`tour('${p}')`);
 for (const s of ['add', 'shapes', 'precomps', 'comps', 'menu', 'view', 'compset', 'goto', 'proj']) STATES['sheet ' + s] = new Function(`ui.sel = null; ui.panel = null; A.editor(); A.sheet('${s}')`);
 STATES['sheet num'] = () => { tour('transform'); A.num('pos.0'); };
@@ -60,7 +72,7 @@ function audit() {
     page.on('pageerror', (e) => out.push(`script error: ${e.message}`));
     await page.goto(url); await page.waitForTimeout(300);
     for (const nav of ['gesture', 'buttons']) for (const [name, fn] of Object.entries(STATES)) {
-      await page.evaluate((v) => { ui.nav = v; }, nav); await page.evaluate(fn); await page.waitForTimeout(20); n++;
+      await page.evaluate((v) => { ui.nav = v; ui.many = ui.pen = null; ui.sub = null; }, nav); await page.evaluate(fn); await page.waitForTimeout(20); n++;
       for (const b of await page.evaluate(audit)) out.push(`${w}x${h} ${nav} ${name}: ${b}`);
     }
     await page.close(); return [n, out];

@@ -65,7 +65,7 @@ async function gestures(browser, w, h) {
   const sc = await get(() => { const e = document.querySelector('.tl-body'); e.scrollTop = 0; return e.scrollHeight - e.clientHeight; });
   if (sc > 20) { await p.touch([rows[1]], [[rows[1][0], rows[1][1] - 80]]); await wait(200); check(at + 'swipe scrolls the layers', (await get(() => document.querySelector('.tl-body').scrollTop)) > 5 && JSON.stringify(await order()) === JSON.stringify(a), sc); }
 
-  await start(); const hs = () => get(() => { const c = document.querySelector('.stage').getBoundingClientRect(), g = (q) => [c.x + q[0], c.y + q[1]]; return { o: g(handles.o), rot: g(handles.rot), h: handles.hs.map(g) }; });
+  await start(); const hs = () => get(async () => { await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok))); /* handles follow the next paint */ const c = document.querySelector('.stage').getBoundingClientRect(), g = (q) => [c.x + q[0], c.y + q[1]]; return { o: g(handles.o), rot: g(handles.rot), h: handles.hs.map(g) }; });
   await get(() => { titleLayer().pr.scale.k = []; draw(); }); t0 = await title();
   let g = await hs(); await p.touch([[g.o[0], g.o[1] + 8]], [[g.o[0] + 30, g.o[1] + 38]]); t1 = await title(); check(at + 'drag in the preview moves', t1.pos[0] > t0.pos[0] && t1.pos[1] > t0.pos[1], [t0.pos, t1.pos]); await undo();
   g = await hs(); const c = g.h[2]; await p.touch([c], [[c[0] + (c[0] - g.o[0]) * 0.3, c[1] + (c[1] - g.o[1]) * 0.3]]); t1 = await title(); check(at + 'corner scales', t1.scale[0] > t0.scale[0] * 1.15, [t0.scale, t1.scale]); await undo();
@@ -83,6 +83,37 @@ async function gestures(browser, w, h) {
   await p.context().close();
 }
 
+/** Pen, motion path, camera and several layers at once. */
+async function tools(browser, w, h) {
+  const p = await open(browser, w, h), at = `${w}x${h} `, get = (f, a) => p.evaluate(f, a); await get(() => { ui.snap = false; });
+  const s = await p.mid('.stage'), path = () => get(() => copy(val(penTarget().p, ui.f)));
+  await get(() => A.pennew()); await p.tap(s[0] - 40, s[1] + 30); await p.tap(s[0], s[1] - 40); await p.touch([[s[0] + 45, s[1] + 30]], [[s[0] + 45, s[1] + 60]]);
+  let q = await path(); check(at + 'pen places three points, the last one curved', q.length === 3 && q[2][3] > 0 && !q[0][2], q);
+  await p.touch([[s[0], s[1] - 40]], [[s[0] + 10, s[1] - 60]]); let r = await path(); check(at + 'pen moves a point', r.length === 3 && r[1][1] < q[1][1], r); await get(() => A.undo()); check(at + 'undo a pen move', JSON.stringify(await path()) === JSON.stringify(q), await path());
+  await get(() => A.pendone()); check(at + 'the path is a layer', await get(() => sel()?.shape === 'path'), null);
+  await get(() => { const l = titleLayer(), c = comp(); ui.sel = l.id; l.parent = null; l.pr.scale.k = []; l.pr.pos = prop([540, 700], [key(10, [340, 600]), key(100, [740, 600])]); ui.f = 44; ui.panel = 'transform'; void c; draw(); });
+  const mid = await get(() => { const l = sel(), z = stageRect(), b = document.querySelector('.stage').getBoundingClientRect(), v = pathPoints(l, z)(bendPoint(...l.pr.pos.k)); return [b.x + v[0], b.y + v[1]]; });
+  await p.touch([mid], [[mid[0], mid[1] - 30]]); check(at + 'the motion path bends', await get(() => sel().pr.pos.k[0].bend?.[1] < -20), await get(() => sel().pr.pos.k));
+  await get(() => { demo('camera'); A.all3d(); A.spread(); A.cammode('orbit'); }); const oy = await get(() => val(sel().pr.oy, ui.f)); await p.touch([[s[0], s[1]]], [[s[0] + 40, s[1]]]); check(at + 'drag orbits the camera', (await get(() => val(sel().pr.oy, ui.f))) !== oy, oy);
+  await get(() => { ui.sel = null; ui.panel = null; ui.many = null; draw(); document.querySelector('.tl-body').scrollTop = 0; });
+  const rows = await get(() => [...document.querySelectorAll('.tl-body .tr:not(.sub) .nb')].slice(0, 3).map((n) => { const b = n.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; }));
+  await p.touch([rows[0]], [rows[0]], { hold: 460, steps: 1 }); await p.tap(...rows[1]); check(at + 'hold a name, then tap: two layers chosen', (await get(() => ui.many?.size)) === 2, await get(() => ui.many?.size));
+  const t0 = await get(() => chosen().map((l) => l.in)), bar = await get(() => { const l = chosen()[0], b = document.querySelector(`.trk[data-t="${l.id}"]`).getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; });
+  await p.touch([bar], [[bar[0] + 20, bar[1]]]); const t1 = await get(() => chosen().map((l) => l.in)); check(at + 'chosen layers move together', t1[0] > t0[0] && t1[0] - t0[0] === t1[1] - t0[1], [t0, t1]);
+  const n = await get(() => comp().layers.length); await get(() => A.many('group')); check(at + 'group puts them in one composition', (await get(() => comp().layers.length)) === n - 1, n); await get(() => A.undo()); check(at + 'undo a group', (await get(() => comp().layers.length)) === n, n);
+  await p.context().close();
+}
+
+/** Checks the maths behind loops, links and counters, and that every scene draws and plays. */
+async function motion(browser) {
+  const p = await open(browser, 390, 844), get = (f) => p.evaluate(f);
+  const r = await get(() => { const k = [key(0, 0, EASE.linear), key(10, 100, EASE.linear)], at = (expr, f) => Math.round(val({ v: 0, k, expr }, f)); return [at('loopOut("cycle")', 13), at('loopOut("pingpong")', 13), at('loopOut("continue")', 13), at(null, 13)]; });
+  check('loops', JSON.stringify(r) === '[30,70,130,100]', r);
+  check('a slider on a null drives another layer', await get(() => { const c = comp(), n = layer('null', 'n', c); n.fx.push(makeFx('Slider Control', { v: 42 })); c.layers.push(n); return val({ v: 0, k: [], link: { l: n.id, p: `fx.${n.fx[0].id}.v` } }, 5) === 42; }), null);
+  const bad = await get(() => { const out = []; for (let i = 0; i < SCENES.length; i++) { const c = newComp('x', 540, 960, 30, 4); P.comps.push(c); P.active = c.id; ui.f = 0; A.scene(i); const seen = new Set(); for (const f of [2, 40, 110]) { const x = off(108, 192); render(x, c, f, 0.2); const d = x.getImageData(0, 0, 108, 192).data; let h = 0; for (let j = 0; j < d.length; j += 4) h = (h * 31 + d[j] + d[j + 1] * 3 + d[j + 2] * 7) % 1e9; seen.add(h); done(x); } if (i && seen.size < 2 && SCENES[i][1] !== 'Location pin') out.push(SCENES[i][1]); } return out; });
+  check('scenes move', !bad.length, bad); await p.context().close();
+}
+
 /** Presses each button of each screen from a clean start; one that changes nothing is a dead button. */
 async function buttons(browser, w, h) {
   const p = await open(browser, w, h);
@@ -91,13 +122,14 @@ async function buttons(browser, w, h) {
     const dead = [], thrown = [], clean = JSON.stringify(P), keep = JSON.stringify(ui, (k, v) => (v instanceof Set ? [...v] : v)); let count = 0;
     window.open = () => null; HTMLInputElement.prototype.click = function () { window.picked = (window.picked || 0) + 1; };
     // Under a sheet, or the choice that is already made: pressing it rightly changes nothing.
-    const already = (name, act, b) => ((ui.sheet || ui.page) && !b.closest('#over')) || act === 'place|centre' || act === 'gt|00' || /^setcol|^own\|color/.test(act) || (act.startsWith('parent|') && +act.slice(7) === sel()?.parent);
+    const already = (name, act, b) => ((ui.sheet || ui.page) && !b.closest('#over')) || act === 'place|centre' || act === 'gt|00' || (act.startsWith('nudge') && [R[ui.focus]?.min, R[ui.focus]?.max].includes(getNum(ui.focus))) || /^setcol|^own\|color/.test(act) || (act.startsWith('parent|') && +act.slice(7) === sel()?.parent);
     const kinds = ['text', 'shape', 'video', 'audio', 'null', 'adjust'], views = {};
     for (const [n, f] of JUMP) views[n] = f;
-    for (const s of ['shapes', 'precomps', 'comps', 'menu', 'view', 'compset', 'goto', 'proj']) views['sheet ' + s] = () => { A.editor(); ui.sel = null; A.sheet(s); };
+    for (const s of ['missing', 'shapes', 'precomps', 'comps', 'menu', 'view', 'compset', 'goto', 'proj']) views['sheet ' + s] = () => { A.editor(); ui.sel = null; A.sheet(s); };
     for (const k of kinds) if (comp().layers.some((l) => l.type === k)) { views['pick ' + k] = () => { A.editor(); ui.panel = null; ui.sel = comp().layers.find((l) => l.type === k).id; draw(); }; }
     for (const [k, q] of [['shape', 'shape'], ['audio', 'audio'], ['video', 'speed'], ['text', 'parent'], ['text', 'layer'], ['text', 'history'], ['text', 'markers'], ['text', 'project']]) views['panel ' + q] = () => { A.editor(); ui.sel = comp().layers.find((l) => l.type === k).id; ui.panel = q; ui.sub = null; draw(); };
-    const reset = () => { const c = JSON.parse(clean); for (const k of Object.keys(P)) delete P[k]; Object.assign(P, c); const u = JSON.parse(keep); for (const k in u) ui[k] = ui[k] instanceof Set ? new Set(u[k]) : u[k]; H.undo.length = H.redo.length = 0; if (ui.playing) play(false); draw(); };
+    views.versions = () => A.page('backups'); views.many = () => { A.editor(); ui.many = new Set(comp().layers.slice(1, 3).map((l) => l.id)); ui.sel = ui.panel = null; draw(); }; views.property = () => { tour('transform'); A.prop('scale.0'); }; views.link = () => { tour('transform'); A.prop('rot'); A.sheet('link'); };
+    const reset = () => { ui.many = ui.pen = null; const c = JSON.parse(clean); for (const k of Object.keys(P)) delete P[k]; Object.assign(P, c); const u = JSON.parse(keep); for (const k in u) ui[k] = ui[k] instanceof Set ? new Set(u[k]) : u[k]; H.undo.length = H.redo.length = 0; ui.layerClip = null; if (ui.playing) play(false); draw(); };
     const snap = () => app.innerHTML.replace(/ style="[^"]*"/g, '') + JSON.stringify(P) + JSON.stringify([ui.zoom, ui.f, ui.x0, ui.view, ui.sheet, ui.page, ui.panel]) + (window.picked || 0);
     for (const [name, go] of Object.entries(views)) {
       reset(); go(); const list = [...new Set([...app.querySelectorAll('[data-a]:not([disabled])')].map((b) => b.dataset.a).filter(Boolean))].slice(0, 90);
@@ -131,7 +163,7 @@ async function media(browser, files) {
 (async () => {
   const browser = await chromium.launch(), files = process.argv.slice(2);
   const only = process.env.ONLY, run = [[360, 640], [390, 844], [844, 390], [800, 1280]].filter((s) => !only || only === s.join('x')).map(([w, h]) => gestures(browser, w, h).catch((e) => fails.push(`${w}x${h} stopped: ${e.message.split('\n')[0]}`)));
-  await Promise.all([...run, only ? null : buttons(browser, 390, 844), files.length ? media(browser, files) : null]); await browser.close();
+  await Promise.all([...run, only ? null : tools(browser, 390, 844), only ? null : tools(browser, 360, 640), only ? null : motion(browser), only ? null : buttons(browser, 390, 844), files.length ? media(browser, files) : null]); await browser.close();
   fails.push(...new Set(errors.map((e) => 'script error: ' + e))); fails.forEach((f) => console.log(f.slice(0, 400)));
   console.log(`${passed} passed, ${fails.length} failed`); process.exitCode = fails.length ? 1 : 0;
 })();

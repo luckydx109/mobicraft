@@ -124,4 +124,5 @@ under [`docs/brand/LICENSE-brand.txt`](docs/brand/LICENSE-brand.txt). Forks and 
 | `docs/brand/artcraft-mark.svg` | ArtCraft Team | Original work: first-party ArtCraft brand mark (ArtCraft symbol ("A" mark), blue) | ArtCraft brand terms, not open source (`docs/brand/LICENSE-brand.txt`) |
 
 - Phone design icons, sample footage and beat, all drawn or synthesised in code: `design/mobile/ui.js`, `design/mobile/engine.js` (original work, MIT OR Apache-2.0).
+- Country outlines in `design/mobile/world.js`: Natural Earth 1:110m (public domain, https://www.naturalearthdata.com), converted from world-atlas 2.0.2 (Michael Bostock, https://github.com/topojson/world-atlas, ISC).
 - Appearance theme previews, drawn procedurally from original shapes: `crates/ui-egui/src/panels/settings.rs` (original work, MIT OR Apache-2.0).

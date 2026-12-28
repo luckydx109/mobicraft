@@ -6,10 +6,12 @@ stand-in so the design can be touched: export, update, saving and most of the ef
 
 | File | What it is | Port it? |
 |---|---|---|
-| `ui.js`, `app.css` | every screen, control and gesture | yes, into `crates/ui-egui/src/mobile*.rs` |
+| `ui.js`, `ui-more.js`, `app.css` | every screen, control and gesture | yes, into `crates/ui-egui/src/mobile*.rs` |
 | `surface-map.json` | the EffectCraft command each control and gesture runs | yes, it is the wiring list |
 | `surface.js` | all menu commands and effects, read from EffectCraft's source | no, the app reads the engine's own lists |
+| `world.js` | country outlines for the map scenes (Natural Earth, public domain) | when maps are built |
 | `engine.js` | stand-in document, sample footage and preview | no, EffectCraft's engine does this |
+| `CHECKLIST.md` | the requirement list: where each item is, and what EffectCraft already has | |
 | `tools/` | the checks below | keep |
 
 ## Rules
@@ -43,12 +45,16 @@ true, one accent (`--acc`), Inter for text, JetBrains Mono for numbers.
 | Preview | two fingers | zoom and pan the view, never the layer |
 | Timeline | drag a bar, drag its white grips | move, trim |
 | Timeline | two fingers | zoom in time |
-| Timeline | hold a layer's name, then drag | reorder |
+| Timeline | hold a layer's name, then drag / let go | reorder / choose several layers |
 | Timeline | drag a diamond | move a keyframe |
 | Ruler, layer strip | drag | scrub |
 | Time | drag / tap | step frames / type a time |
 | Dial | drag, or tap the number | change a value, or type it |
 | Graph | drag a round handle | shape the easing |
+| Property name | tap | loop, wiggle, expression, follow another layer |
+| Preview, Transform open | drag the motion path or its middle dot | move or curve the path |
+| Preview, pen | tap, drag a point, drag a handle | add, move, curve |
+| Preview, Camera open | drag | pan, orbit, dolly or roll |
 
 When a row is reordered, move the row; do not rebuild the list under the finger, or the phone drops the touch.
 
@@ -80,7 +86,7 @@ The icons here are original line drawings; no code, artwork or other assets come
 
 ## Checks
 ```
-node design/mobile/tools/check_layout.js      # 38 screens x 2 navigation bars x 11 sizes: nothing off screen, covered, cut off or too small
+node design/mobile/tools/check_layout.js      # 54 screens x 2 navigation bars x 11 sizes: nothing off screen, covered, cut off or too small
 node design/mobile/tools/check_touch.js       # every gesture with real touches, every button; add media files to test import
 python3 design/mobile/tools/check_surface_map.py [effectcraft_dir]
 ```
