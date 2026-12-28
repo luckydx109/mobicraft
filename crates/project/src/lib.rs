@@ -907,6 +907,40 @@ impl Comp {
             && layers.iter().zip(&o.layers).all(|(a, b)| a.same_pixels(b))
     }
 
+    /// The same composition but for its layers (and the switches and markers that change no
+    /// pixels): what a frame depends on besides the layers it shows.
+    pub fn same_but_layers(&self, o: &Comp) -> bool {
+        let bare = |c: &Comp| Comp {
+            width: c.width,
+            height: c.height,
+            pixel_aspect: c.pixel_aspect,
+            frame_rate: c.frame_rate,
+            duration: c.duration,
+            display_start: c.display_start,
+            background: c.background,
+            work_area: Default::default(),
+            layers: Vec::new(),
+            markers: c.markers.iter().filter(|m| m.protected && m.duration > Tick::ZERO).cloned().collect(),
+            shutter_angle: c.shutter_angle,
+            shutter_phase: c.shutter_phase,
+            motion_blur_samples: c.motion_blur_samples,
+            motion_blur_adaptive_limit: c.motion_blur_adaptive_limit,
+            renderer: c.renderer,
+            hide_shy: false,
+            enable_motion_blur: c.enable_motion_blur,
+            enable_frame_blending: c.enable_frame_blending,
+            draft_3d: c.draft_3d,
+            preserve_frame_rate: c.preserve_frame_rate,
+            preserve_resolution: c.preserve_resolution,
+            poster_time: c.poster_time,
+            global_light: c.global_light.clone(),
+            guides: c.guides.clone(),
+            essential: c.essential.clone(),
+            resolution: Resolution::Auto,
+        };
+        bare(self) == bare(o)
+    }
+
     /// Draws the same pixels as `o` once plain markers are ignored: they change no pixels. Protected
     /// time markers with a duration set the timing (Responsive Design), so those still count.
     pub fn same_pixels_ignoring_markers(&self, o: &Comp) -> bool {

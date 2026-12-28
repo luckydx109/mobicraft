@@ -79,6 +79,15 @@ pub fn open(out: &AudioOutput) -> Option<Box<dyn AudioDevice>> {
     Some(Box::new(CpalOut { out: out.clone(), rate, latency: Arc::new(AtomicU64::new(0)), stop: None, thread: None }))
 }
 
+/// The device's latency in seconds, from what the backend `said`. cpal's Android backend counts
+/// `playback` from the phone's start and `callback` from the stream's: their distance is the
+/// phone's uptime, and a sound clock held back by that never left the first frame. The picture
+/// stood still while the sound played.
+fn device_latency(said: Option<f64>) -> f64 {
+    let usual = if cfg!(target_os = "android") { 0.05 } else { 0.0 };
+    said.filter(|s| (0.0..2.0).contains(s) && !cfg!(target_os = "android")).unwrap_or(usual)
+}
+
 fn run<T: SizedSample + FromSample<f32>>(
     dev: &cpal::Device,
     cfg: &cpal::StreamConfig,
@@ -114,8 +123,8 @@ fn run<T: SizedSample + FromSample<f32>>(
             }
             // Frames between "handed over" and "audible": device latency plus this buffer.
             let ts = info.timestamp();
-            let dev_lat = ts.playback.duration_since(&ts.callback).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-            latency.store((dev_lat * rate) as u64 + frames as u64, Ordering::Relaxed);
+            let dev_lat = ts.playback.duration_since(&ts.callback).map(|d| d.as_secs_f64());
+            latency.store((device_latency(dev_lat) * rate) as u64 + frames as u64, Ordering::Relaxed);
         },
         |e| log::warn!("audio output: {e}"),
         None,
@@ -222,6 +231,14 @@ impl Drop for CpalOut {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phones_uptime_is_not_a_latency() {
+        assert_eq!(device_latency(Some(0.12)), 0.12);
+        assert_eq!(device_latency(Some(86_400.0)), 0.0);
+        assert_eq!(device_latency(Some(f64::NAN)), 0.0);
+        assert_eq!(device_latency(None), 0.0);
+    }
 
     #[test]
     fn preferred_buffer_is_about_ten_milliseconds() {

@@ -4,7 +4,8 @@
 //! never waits for the compositor. Results land in a memory-budgeted cache keyed by the comp's
 //! *content* ([`comp_content`]: the comp and everything it uses), frame, scale, view and render
 //! options; the timeline draws the cached range as the green cache bar. An edit keeps the frames
-//! of every comp it doesn't touch, and undo finds the frames of the state it returns to.
+//! of every comp it doesn't touch and, in the comp it does, of the times it doesn't change
+//! ([`changed_frames`]); undo finds the frames of the state it returns to.
 //! Switches that don't change pixels (Audio, Lock, Shy, Hide Shy Layers) keep the frames too.
 //! When the budget is full the least recently shown frames go first.
 //!
@@ -28,9 +29,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_engine::project::{Comp, ItemId, ItemKind, LayerSource, Node, Project, PropGroup};
+use effectcraft_engine::render::changed::{Changed, changed_frames};
 use effectcraft_engine::render::disk_cache::{self, DiskCache};
 use effectcraft_engine::render::{CancellableFootage, ExprHost, FootageSource, LayerCache, RenderOpts, Renderer};
 use effectcraft_engine::time::Tick;
+
+use crate::frame_file::{FrameFile, Slot};
 use effectcraft_gpu::{DisplayFrame, Gpu};
 use rayon::prelude::*;
 
@@ -227,6 +231,26 @@ impl Cache {
         }
         self.order.retain(|k| !gone.contains(&k.content));
     }
+    /// After an edit: the frames it doesn't touch belong to the new content `to` from now on.
+    fn keep_unchanged(&mut self, comp: u64, from: u64, to: u64, changed: &Changed) {
+        let moved = |k: &FrameKey| (k.comp == comp && k.content == from && !changed.contains(k.frame)).then_some(FrameKey { content: to, ..*k });
+        let pairs: Vec<(FrameKey, FrameKey)> = self.map.keys().filter_map(|k| Some((*k, moved(k)?))).collect();
+        for (old, new) in pairs {
+            if let Some(img) = self.map.remove(&old)
+                && let Some(twin) = self.map.insert(new, img)
+            {
+                self.forget(&twin);
+            }
+        }
+        let mut seen = HashSet::new();
+        let map = &self.map;
+        self.order.retain_mut(|k| {
+            if let Some(new) = moved(k) {
+                *k = new;
+            }
+            map.contains_key(k) && seen.insert(*k)
+        });
+    }
     fn evict_to_budget(&mut self) {
         while self.bytes > self.budget {
             let Some(old) = self.victim().and_then(|i| self.order.remove(i)) else { break };
@@ -368,6 +392,11 @@ fn frame_disk_key(keys: &ContentKeys, project: &Project, key: &FrameKey, opts_ha
     disk_cache::frame_key(content, key.frame, key.scale, key.view ^ opts_hash)
 }
 
+/// A viewer frame's place in the project's preview file.
+fn file_slot(key: &FrameKey, opts_hash: u64) -> Slot {
+    Slot { comp: key.comp, frame: key.frame, scale: key.scale, look: key.view ^ opts_hash }
+}
+
 /// A frame for a [`RemoteFrames`] renderer.
 pub struct RemoteJob {
     pub project: Arc<Project>,
@@ -428,6 +457,45 @@ pub fn comp_has_effects(project: &Project, comp: ItemId) -> bool {
     walk(project, comp, 0)
 }
 
+/// The project's preview file and the states of its comps its pictures are filed under.
+#[derive(Default)]
+struct ProjectFile {
+    file: Option<Arc<FrameFile>>,
+    /// Per comp: the project whose content its pictures show.
+    filed: HashMap<u64, Arc<Project>>,
+    /// Per comp: the state after the latest edit, waiting for [`refile`].
+    edited: HashMap<u64, Arc<Project>>,
+    working: bool,
+}
+
+type SharedFile = Arc<Mutex<ProjectFile>>;
+
+/// Bring the preview file up to date with the edits since: the pictures of the frames they leave
+/// alone are filed under the comp's new content. Edits that come in meanwhile are taken together.
+fn refile(shared: &SharedFile) {
+    loop {
+        let next = shared.lock().ok().and_then(|mut p| {
+            let next = p.file.clone().and_then(|f| {
+                let comp = *p.edited.keys().next()?;
+                Some((f, comp, p.filed.get(&comp)?.clone(), p.edited.remove(&comp)?))
+            });
+            p.working = next.is_some();
+            next
+        });
+        let Some((file, comp, old, new)) = next else { return };
+        let changed = changed_frames(&old, &new, ItemId(comp));
+        if changed != Changed::Everything {
+            let key = |p: &Project| disk_cache::comp_content_key(p, ItemId(comp));
+            file.retag(comp, key(&old), key(&new), |f| !changed.contains(f));
+        }
+        if let Ok(mut p) = shared.lock()
+            && p.file.as_ref().is_some_and(|f| Arc::ptr_eq(f, &file))
+        {
+            p.filed.insert(comp, new);
+        }
+    }
+}
+
 pub struct Frames {
     cache: Arc<Mutex<Cache>>,
     /// Keys queued or rendering.
@@ -440,6 +508,10 @@ pub struct Frames {
     ctx: Option<egui::Context>,
     /// Render time of the last viewer (urgent) frame in ms, for the Info panel / perf readout.
     pub last_ms: Arc<Mutex<f64>>,
+    /// Smoothed time a frame of the RAM preview takes on its worker, in ms (0: none yet).
+    pace_ms: Arc<Mutex<f64>>,
+    /// The project's preview file ([`Frames::set_file`]).
+    file: SharedFile,
     content_keys: ContentKeys,
     #[cfg(not(target_arch = "wasm32"))]
     content_key_jobs: Arc<Mutex<ContentKeyJobs>>,
@@ -461,6 +533,9 @@ impl Default for Frames {
     fn default() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 16);
+        // A phone's interface and sound stay fluent only with cores of their own.
+        #[cfg(target_os = "android")]
+        let threads = threads.saturating_sub(2).max(2);
         Frames {
             cache: Arc::new(Mutex::new(Cache { map: HashMap::new(), order: VecDeque::new(), bytes: 0, gpu_bytes: 0, budget: 3 << 30, gpu_budget: GPU_BUDGET, playhead: None })),
             inflight: Arc::new(Mutex::new(HashSet::new())),
@@ -471,11 +546,15 @@ impl Default for Frames {
             pool: rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .thread_name(|i| format!("ec-frame-{i}"))
+                // The VP9 decoder needs more than the 2 MB a thread gets by default.
+                .stack_size(16 << 20)
                 .panic_handler(|_| log::error!("a frame render panicked; that frame was skipped"))
                 .build()
                 .ok(),
             ctx: None,
             last_ms: Arc::new(Mutex::new(0.0)),
+            pace_ms: Arc::default(),
+            file: Arc::default(),
             content_keys: Arc::default(),
             #[cfg(not(target_arch = "wasm32"))]
             content_key_jobs: Arc::default(),
@@ -734,12 +813,77 @@ impl Frames {
         if bases.len() > MAX_KEEPERS {
             bases.clear();
         }
-        bases.insert(comp.0, (plain, project.clone()));
+        if let Some((old_id, old)) = bases.insert(comp.0, (plain, project.clone()))
+            && old_id != plain
+        {
+            let changed = changed_frames(&old, project, comp);
+            if changed != Changed::Everything
+                && let Ok(mut c) = self.cache.lock()
+            {
+                c.keep_unchanged(comp.0, old_id, plain, &changed);
+            }
+        }
+        drop(bases);
+        self.note_edit(project, comp);
         (plain, None)
+    }
+
+    /// Keep previews in `file` from now on, a file of the open project (`None`: only in memory).
+    pub fn set_file(&self, file: Option<Arc<FrameFile>>) {
+        if let Ok(mut p) = self.file.lock() {
+            *p = ProjectFile { file, working: p.working, ..Default::default() };
+        }
+    }
+
+    pub fn file(&self) -> Option<Arc<FrameFile>> {
+        self.file.lock().ok()?.file.clone()
+    }
+
+    /// `comp` of `project` is about to be shown: see that its pictures on file follow.
+    fn note_edit(&self, project: &Arc<Project>, comp: ItemId) {
+        let Ok(mut p) = self.file.lock() else { return };
+        if p.file.is_none() {
+            return;
+        }
+        if let std::collections::hash_map::Entry::Vacant(first) = p.filed.entry(comp.0) {
+            first.insert(project.clone());
+            return;
+        }
+        p.edited.insert(comp.0, project.clone());
+        if std::mem::replace(&mut p.working, true) {
+            return;
+        }
+        drop(p);
+        let shared = self.file.clone();
+        let work = move || {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| refile(&shared))).is_err() {
+                log::error!("could not compare two states of the project; their preview renders again");
+                if let Ok(mut p) = shared.lock() {
+                    p.working = false;
+                }
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        match &self.pool {
+            Some(pool) => pool.spawn(work),
+            None => rayon::spawn(work),
+        }
+        #[cfg(target_arch = "wasm32")]
+        work();
+    }
+
+    /// Time a preview frame takes on its worker, in ms (0 before the first one).
+    pub fn pace_ms(&self) -> f64 {
+        self.pace_ms.lock().map(|p| *p).unwrap_or(0.0)
     }
 
     pub fn is_cached(&self, k: &FrameKey) -> bool {
         self.cache.lock().map(|c| c.map.contains_key(k)).unwrap_or(false)
+    }
+
+    /// The frame is queued or rendering.
+    pub fn is_pending(&self, k: &FrameKey) -> bool {
+        self.inflight.lock().is_ok_and(|s| s.contains(k))
     }
 
     pub fn inflight(&self) -> usize {
@@ -760,12 +904,13 @@ impl Frames {
     /// no blue frames until the content key is ready; hashing never blocks timeline painting.
     pub fn disk_frames(&self, src: &RenderSource, base: &FrameKey, frames: i64, opts: &RenderOpts) -> Vec<i64> {
         let remote = self.remote.as_ref().filter(|r| r.disk());
+        let file = self.file();
         let contains = |k: u128| match (&src.disk, remote) {
             (Some(dc), _) => dc.contains(disk_cache::Kind::Frame, k),
             (None, Some(r)) => r.disk_contains(k),
             (None, None) => false,
         };
-        if src.disk.is_none() && remote.is_none() {
+        if src.disk.is_none() && remote.is_none() && file.is_none() {
             return vec![];
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -783,7 +928,10 @@ impl Frames {
         let oh = opts_hash(opts);
         (0..frames.clamp(0, 100_000))
             .filter(|f| !ram.contains(f))
-            .filter(|f| contains(disk_cache::frame_key(content, *f, base.scale, base.view ^ oh)))
+            .filter(|f| match &file {
+                Some(file) => file.contains(&file_slot(&FrameKey { frame: *f, ..*base }, oh), content),
+                None => contains(disk_cache::frame_key(content, *f, base.scale, base.view ^ oh)),
+            })
             .collect()
     }
 
@@ -963,6 +1111,8 @@ impl Frames {
             inflight: self.inflight.clone(),
             ctx: self.ctx.clone(),
             last: self.last_ms.clone(),
+            pace: self.pace_ms.clone(),
+            file: self.file.clone(),
             content_keys: self.content_keys.clone(),
             gpu_retired: self.gpu_retired.clone(),
         }
@@ -1092,6 +1242,8 @@ struct Worker {
     inflight: Arc<Mutex<HashSet<FrameKey>>>,
     ctx: Option<egui::Context>,
     last: Arc<Mutex<f64>>,
+    pace: Arc<Mutex<f64>>,
+    file: SharedFile,
     content_keys: ContentKeys,
     gpu_retired: Arc<AtomicBool>,
 }
@@ -1148,10 +1300,15 @@ impl Worker {
         };
         let t0 = web_time::Instant::now();
         let disk = job.src.disk.as_ref().map(|dc| (dc.clone(), frame_disk_key(content_keys, &job.src.project, &job.key, opts_hash(&job.opts))));
-        let from_disk = disk.as_ref().and_then(|(dc, k)| dc.get_frame(*k));
+        // The preview file is for playing: the paused viewer's own frame is always rendered.
+        let file = self.file.lock().ok().and_then(|p| p.file.clone()).filter(|_| !job.urgent);
+        let file = file.map(|f| (f, file_slot(&job.key, opts_hash(&job.opts)), content_key(content_keys, &job.src.project, job.key.revision, job.key.comp)));
+        let filed = file.as_ref().and_then(|(f, slot, tag)| f.get(slot, *tag));
+        let file = file.filter(|_| filed.is_none());
+        let from_disk = disk.as_ref().and_then(|(dc, k)| dc.get_frame(*k)).map(|f| (f.width, f.height, f.rgba));
         let disk_hit = from_disk.is_some();
-        let ci = match from_disk {
-            Some(f) => FrameImage::Cpu(Arc::new(egui::ColorImage::from_rgba_premultiplied([f.width as usize, f.height as usize], &f.rgba))),
+        let ci = match filed.map(|p| (p.width, p.height, p.rgba)).or(from_disk) {
+            Some((w, h, rgba)) => FrameImage::Cpu(Arc::new(egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], &rgba))),
             None => match self.render_guarded(&job).filter(|_| !job.cancel.load(Ordering::Relaxed)) {
                 Some(ci) => ci,
                 // Called off (frames it read may be missing) or failed: not cached, and not
@@ -1165,6 +1322,12 @@ impl Worker {
         // Publish the shared frame and wake the viewer before optional RGBA conversion
         // and compression. Persistence still runs on this worker, using the same snapshot.
         self.finish(&job, ci.clone(), t0);
+        if let (Some((f, slot, tag)), FrameImage::Cpu(img)) = (file, &ci) {
+            let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+            if let Err(e) = f.put(slot, tag, img.size[0] as u32, img.size[1] as u32, &rgba) {
+                log::warn!("preview file: {e}");
+            }
+        }
         if !disk_hit && let (Some((dc, k)), FrameImage::Cpu(img)) = (&disk, &ci) {
             let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
             dc.put_frame(*k, img.size[0] as u32, img.size[1] as u32, &rgba);
@@ -1181,8 +1344,12 @@ impl Worker {
     }
 
     fn finish_key(&self, key: FrameKey, urgent: bool, img: FrameImage, t0: web_time::Instant) {
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
         if urgent && let Ok(mut l) = self.last.lock() {
-            *l = t0.elapsed().as_secs_f64() * 1000.0;
+            *l = ms;
+        }
+        if !urgent && let Ok(mut p) = self.pace.lock() {
+            *p = if *p > 0.0 { *p * 0.8 + ms * 0.2 } else { ms };
         }
         if let Ok(mut c) = self.cache.lock()
             && (!img.is_gpu() || !self.gpu_retired.load(Ordering::Acquire))

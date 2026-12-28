@@ -23,7 +23,7 @@ struct Export {
 }
 
 /// The formats a phone mostly needs: shown without opening More.
-const COMMON: [&str; 5] = ["H.264", "HEVC (H.265)", "Animated GIF", "PNG Sequence", "WAV"];
+const COMMON: [&str; 6] = ["H.264", "HEVC (H.265)", "QuickTime (ProRes)", "Animated GIF", "PNG Sequence", "WAV"];
 
 const RES: [(&str, &str); 4] = [("Full", "full"), ("Half", "half"), ("Third", "third"), ("Quarter", "quarter")];
 

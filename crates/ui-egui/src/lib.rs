@@ -17,11 +17,13 @@ pub mod dock;
 mod dock_shared;
 pub mod dock_ui;
 mod expression_diagnostics;
+pub mod frame_file;
 pub mod frames;
 pub mod gpu_failure;
 pub mod header;
 pub mod i18n;
 pub mod icons;
+pub mod live_preview;
 pub mod menu_keys;
 pub mod menus;
 pub mod mobile;
@@ -261,6 +263,10 @@ pub struct Playback {
     pub audio_held: bool,
     /// When the last frames were shown (seconds, the last second's worth): the achieved rate.
     pub shown_at: std::collections::VecDeque<f64>,
+    /// Plays in real time whatever is rendered, as phones do (see [`live_preview`]).
+    pub live: bool,
+    /// Live: how far the sound has come.
+    pub sound: live_preview::Sound,
 }
 
 impl Playback {
@@ -326,6 +332,11 @@ pub struct EffectcraftApp {
     /// When the user last did something (input or an edit): Cache Frames When Idle waits for
     /// a second of quiet. (time, project revision then)
     last_activity: (f64, u64),
+    /// The project path the preview file was opened for ([`Self::follow_project_file`]).
+    file_of: Option<Option<String>>,
+    /// How far [`Self::fill_file`] got: the series and its number of frames, the frame it
+    /// started from, and how many it went through.
+    filled: (Option<(FrameKey, i64)>, i64, i64),
     /// When the project last changed, and its revision then (see [`Self::editing`]).
     last_edit: (f64, u64),
     pub(crate) toast: Option<(String, f64)>,
@@ -432,6 +443,8 @@ impl EffectcraftApp {
             next_token: 1,
             last_ui_time: 0.0,
             last_activity: (0.0, 0),
+            file_of: None,
+            filled: Default::default(),
             last_edit: (0.0, 0),
             toast: None,
             viewer_tex: None,
@@ -917,7 +930,17 @@ impl EffectcraftApp {
         if k < 1.0 && res.is_auto() {
             return full.min((full * 0.5).max(self.session.prefs.adaptive_limit()));
         }
-        full
+        if self.playback.playing { self.preview_scale(full) } else { full }
+    }
+
+    /// The render scale of the frames a preview plays when the viewer renders at `scale`: the
+    /// same, except on a phone with the Resolution on Auto (see [`live_preview::scale`]).
+    fn preview_scale(&self, scale: f64) -> f64 {
+        // MOBILE-HOOK
+        match self.session.active_comp().filter(|c| mobile::active() && c.resolution.is_auto()) {
+            Some(c) => scale.min(live_preview::scale(c.width, c.height)),
+            None => scale,
+        }
     }
 
     /// The cache key of viewer frame `frame` of `comp` at `scale` (see [`Self::frame_series`]).
@@ -943,7 +966,7 @@ impl EffectcraftApp {
     /// comp's current content): what the cache bars count.
     pub fn shown_series(&self, comp: ItemId) -> FrameKey {
         let scale = self.viewer_shown.as_ref().filter(|(_, k)| k.comp == comp.0).map_or(1000, |(_, k)| k.scale);
-        self.frame_series(comp, scale as f64 / 1000.0)
+        self.frame_series(comp, self.preview_scale(scale as f64 / 1000.0))
     }
 
     /// Hash of the comp viewer's 3D view camera (0 for the active camera view).
@@ -1055,11 +1078,14 @@ impl EffectcraftApp {
             audio_frame: (!plan.video).then_some(plan.first),
             audio_held: false,
             shown_at: Default::default(),
+            live: plan.video && mobile::active(), // MOBILE-HOOK
+            sound: live_preview::Sound::new(now),
         };
         if !self.playback.caching {
-            if plan.video {
+            if plan.video && !self.playback.live {
                 self.playback.audio_held = self.audio_plays();
             } else {
+                // MOBILE-HOOK: a phone's preview never waits, so its sound starts at once.
                 self.start_audio(fr.tick_of(plan.first));
             }
         }
@@ -1206,6 +1232,8 @@ impl EffectcraftApp {
         let now = ctx.input(|i| i.time);
         let fr = c.frame_rate;
         let plan = self.playback.plan.filter(|_| self.playback.playing);
+        // Frames made ahead of time are the ones a preview plays.
+        let scale = self.preview_scale(scale);
         let (wa, wb) = match plan {
             Some(p) => (p.start, p.end),
             None => (fr.frame_at(c.work_area.0), fr.frame_at(c.work_area.1 - c.frame_duration())),
@@ -1272,6 +1300,10 @@ impl EffectcraftApp {
                 self.start_audio(fr.tick_of(p.first));
             }
             ctx.request_repaint();
+            return;
+        }
+        if let Some(p) = plan.filter(|p| p.video && self.playback.live) {
+            self.advance_live(ctx, &p, (cid, fr), &series, scale, now); // MOBILE-HOOK
             return;
         }
         let step = plan.map_or(1, |p| p.step);
@@ -1415,6 +1447,82 @@ impl EffectcraftApp {
         ctx.request_repaint();
     }
 
+    /// Playback on a phone: see [`live_preview`].
+    fn advance_live(
+        &mut self,
+        ctx: &egui::Context,
+        plan: &effectcraft_engine::preview::PreviewPlan,
+        comp: (ItemId, effectcraft_engine::time::FrameRate),
+        series: &FrameKey,
+        scale: f64,
+        now: f64,
+    ) {
+        let (cid, fr) = comp;
+        let cur = fr.frame_at(self.session.time());
+        let mut done = false;
+        let mut sound = live_preview::Heard::Playing;
+        if let Some(a) = &mut self.audio {
+            a.pump();
+            self.meter.update(a.feed.take_peaks(), now);
+            sound = self.playback.sound.heard(a.clock(), now);
+        }
+        match sound {
+            live_preview::Heard::Playing => {}
+            // Reading a movie's sound can take long the first time. The picture doesn't wait.
+            live_preview::Heard::Stopped => (self.playback.start_wall, self.playback.start_frame) = (now, cur),
+            live_preview::Heard::Back => self.start_audio(fr.tick_of(cur)),
+            live_preview::Heard::Hopeless => self.audio = None,
+        }
+        let target = match self.audio.as_ref().filter(|_| !self.playback.sound.silent()) {
+            Some(a) => {
+                done = a.finished();
+                let f = audio::frame_of_sample(a.clock(), a.rate, fr).clamp(plan.start, plan.end);
+                plan.start + (f - plan.start).div_euclid(plan.step.max(1)) * plan.step.max(1)
+            }
+            None => {
+                let n = ((now - self.playback.start_wall).max(0.0) * self.playback.fps / plan.step.max(1) as f64).floor() as i64;
+                plan.frame_after(self.playback.start_frame, n).unwrap_or_else(|| {
+                    done = true;
+                    plan.end
+                })
+            }
+        };
+        if done {
+            self.session.set_time(fr.tick_of(plan.end));
+            self.stop();
+            return;
+        }
+        let cached: std::collections::HashSet<i64> = self.frames.cached_frames(series).into_iter().collect();
+        if let Some(f) = live_preview::show(plan, cur, target, |f| cached.contains(&f)) {
+            self.session.set_time(fr.tick_of(f));
+            self.playback.frame_shown(now);
+        } else if live_preview::lost(plan, cur, target) {
+            // Too heavy to follow in real time: the sound must not run away from a picture that
+            // stands still. From here every frame shows as it renders, and the sound comes back
+            // once the frames ahead are cached.
+            self.playback.live = false;
+            self.playback.waiting = true;
+            self.playback.audio_held = self.audio.take().is_some();
+            self.playback.shown_at.clear();
+            self.playback.start_wall = now;
+            self.playback.start_frame = cur;
+            ctx.request_repaint();
+            return;
+        }
+        // One frame more than there are threads waits, so none of them runs dry.
+        let workers = self.frames_parallelism();
+        let room = (workers + 1).saturating_sub(self.frames.inflight());
+        let ms = match self.frames.pace_ms() {
+            ms if ms > 0.0 => ms,
+            _ => self.frames.last_ms.lock().map(|l| *l).unwrap_or(0.0),
+        };
+        let pace = live_preview::Pace::new(ms, workers, self.playback.fps / plan.step.max(1) as f64);
+        for f in live_preview::wanted(plan, target, pace, room, |f| cached.contains(&f) || self.frames.is_pending(&FrameKey { frame: f, ..*series })) {
+            self.request_frame(cid, f, scale);
+        }
+        ctx.request_repaint();
+    }
+
     /// While the project keeps changing (an edit within [`EDIT_QUIET`] seconds), how long until
     /// it counts as settled.
     fn editing(&mut self, now: f64) -> Option<f64> {
@@ -1446,6 +1554,10 @@ impl EffectcraftApp {
         if n < 1 {
             return;
         }
+        if let Some(file) = self.frames.file() {
+            self.fill_file(ctx, comp, series, &file, (wa, n));
+            return;
+        }
         let cur = comp.frame_rate.frame_at(self.session.time()).clamp(wa, wb);
         let fit = self.frames_that_fit(comp, series.scale as f64 / 1000.0).min(n);
         let slots = (self.frames_parallelism() / 2).max(1);
@@ -1466,6 +1578,83 @@ impl EffectcraftApp {
         }
         if pending {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// While idle, with a preview file: render the frames of the work area that are not in it yet,
+    /// each once, then have those around the current time in memory.
+    fn fill_file(
+        &mut self,
+        ctx: &egui::Context,
+        comp: &effectcraft_engine::project::Comp,
+        series: &FrameKey,
+        file: &frame_file::FrameFile,
+        (wa, n): (i64, i64),
+    ) {
+        let scale = series.scale as f64 / 1000.0;
+        let cid = ItemId(series.comp);
+        let slots = (self.frames_parallelism() / 2).max(1);
+        let mut free = slots.saturating_sub(self.frames.inflight());
+        let place = FrameKey { revision: 0, frame: wa, ..*series };
+        let cur = comp.frame_rate.frame_at(self.session.time()).clamp(wa, wa + n - 1);
+        if self.filled.0 != Some((place, n)) {
+            self.filled = (Some((place, n)), cur, 0);
+        }
+        let known: std::collections::HashSet<i64> =
+            self.frames.disk_frames(&self.render_source(), series, wa + n, &self.frame_opts(cid, scale)).into_iter().collect();
+        let end = n.min(file.room_for());
+        while free > 0 && self.filled.2 < end {
+            let f = wa + (self.filled.1 - wa + self.filled.2).rem_euclid(n);
+            self.filled.2 += 1;
+            if !known.contains(&f) && !self.frames.is_cached(&FrameKey { frame: f, ..*series }) {
+                self.request_frame(cid, f, scale);
+                free -= 1;
+            }
+        }
+        let mut pending = self.filled.2 < end;
+        if !pending {
+            if let Err(e) = file.flush() {
+                log::warn!("preview file: {e}");
+            }
+            for k in 0..(self.frames_that_fit(comp, scale) * 9 / 10).min(n) {
+                let f = wa + (cur - wa + k).rem_euclid(n);
+                if self.frames.is_cached(&FrameKey { frame: f, ..*series }) {
+                    continue;
+                }
+                pending = true;
+                if free == 0 {
+                    break;
+                }
+                self.request_frame(cid, f, scale);
+                free -= 1;
+            }
+        }
+        if pending {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        }
+    }
+
+    /// Phones: previews are kept in one file per project, in the app's cache folder.
+    fn follow_project_file(&mut self) {
+        /// Largest preview file of a project, and of all projects together.
+        const PER_PROJECT: u64 = 512 << 20;
+        const TOGETHER: u64 = 1 << 30;
+        if self.file_of.as_ref() == Some(&self.session.path) {
+            return;
+        }
+        let before = self.file_of.replace(self.session.path.clone());
+        let dir = std::path::Path::new(&mobile::data_dir()).join("cache").join("projects");
+        let path = frame_file::path_for(&dir, self.session.path.as_deref());
+        // Saved for the first time: its preview goes along.
+        if before == Some(None) && self.frames.file().is_some() && !path.exists() && std::fs::rename(frame_file::path_for(&dir, None), &path).is_ok() {
+            return;
+        }
+        self.filled = Default::default();
+        self.frames.set_file(None);
+        frame_file::tidy(&dir, &path, TOGETHER.saturating_sub(PER_PROJECT));
+        match frame_file::FrameFile::open(&path, PER_PROJECT) {
+            Ok(f) => self.frames.set_file(Some(std::sync::Arc::new(f))),
+            Err(e) => log::warn!("no preview file {}: {e}", path.display()),
         }
     }
 
@@ -1639,7 +1828,13 @@ impl EffectcraftApp {
                         self.ui.status = e;
                     }
                 }
-                effectcraft_engine::Event::PurgeCaches => self.frames.clear(),
+                effectcraft_engine::Event::PurgeCaches => {
+                    self.frames.clear();
+                    if let Some(Err(e)) = self.frames.file().map(|f| f.clear()) {
+                        log::warn!("preview file: {e}");
+                    }
+                    self.filled = Default::default();
+                }
                 effectcraft_engine::Event::CopyImage { width, height, rgba } => {
                     if let Err(e) = copy_image(ctx, width, height, &rgba) {
                         self.ui.status = e;
@@ -1938,6 +2133,10 @@ impl eframe::App for EffectcraftApp {
         }
         self.last_time = now;
         self.drain_control(ctx);
+        // MOBILE-HOOK
+        if mobile::active() {
+            self.follow_project_file();
+        }
         if !self.synthetic.is_empty() {
             ctx.request_repaint();
         } else if !self.input_waiters.is_empty() {

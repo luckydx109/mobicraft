@@ -15,11 +15,14 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+#[cfg(target_os = "android")]
+pub mod android_codec;
 mod convert;
 pub mod downmix;
 mod dpx;
 pub mod exr_channels;
 mod gif_anim;
+pub mod hw_video;
 mod layered;
 pub use layered::vector_doc;
 mod pool;

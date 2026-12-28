@@ -546,6 +546,20 @@ impl MediaPool {
     }
 }
 
+/// Run the decode `f` of a movie in `codec`. The VP9 and AV1 decoders keep whole blocks on the
+/// stack, more than the 2 MB a thread gets by default, so they get a thread with room.
+fn with_deep_stack<R: Send>(codec: &str, f: impl Fn() -> R + Sync) -> R {
+    #[cfg(not(target_arch = "wasm32"))]
+    if ["VP9", "AV1"].iter().any(|c| codec.contains(c)) {
+        let done = std::thread::scope(|s| std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, &f).ok().and_then(|t| t.join().ok()));
+        if let Some(r) = done {
+            return r;
+        }
+    }
+    let _ = codec;
+    f()
+}
+
 impl Inner {
     fn budget(&self) -> usize {
         self.budget.load(Ordering::Relaxed) as usize
@@ -808,8 +822,8 @@ impl Inner {
             }
             Some(mt) => {
                 let (src, turn) = self.opened(path).ok_or_else(|| MediaError::Io(format!("{path}: cannot open")))?;
-                let vf = src
-                    .video_frame(FrameRequest::full(filmcraft_time::Tick(mt.0)))
+                let request = FrameRequest::full(filmcraft_time::Tick(mt.0));
+                let vf = with_deep_stack(&footage.codec, || src.video_frame(request))
                     .map_err(MediaError::from)
                     .inspect_err(|e| self.note_problem(path, &footage.codec, e))?;
                 // A movie shown turned a quarter (a phone held upright): the footage's size and

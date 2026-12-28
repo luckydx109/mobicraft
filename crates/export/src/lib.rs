@@ -144,9 +144,10 @@ pub struct Report {
     pub overflow: Vec<String>,
 }
 
-/// Formats this build can write (all of them; kept as the hook for optional encoders).
+/// Formats this build can write: HEVC, AV1 and WebM need the `extra-codecs` feature.
 pub fn available_formats() -> Vec<OutputFormat> {
-    OutputFormat::ALL.to_vec()
+    let extra = |f: &OutputFormat| matches!(f, OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::WebM);
+    OutputFormat::ALL.iter().copied().filter(|f| cfg!(feature = "extra-codecs") || !extra(f)).collect()
 }
 
 /// The size of the written frames for a job (crop, resize; H.264 rounds to even).

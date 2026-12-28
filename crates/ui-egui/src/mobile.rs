@@ -342,17 +342,35 @@ fn poll_picked(app: &mut EffectcraftApp, ctx: &egui::Context) {
         return;
     }
     let add = app.session.active_comp_id().is_some();
-    match app.session.execute("mediaBrowser.import", json!({"paths": paths, "addToComp": add})) {
-        Ok(v) => {
-            let n = v.get("items").and_then(|i| i.as_array()).map_or(paths.len(), |i| i.len());
-            app.ui.status = if add {
-                if n == 1 { "Added to the composition".into() } else { format!("Added {n} files to the composition") }
-            } else {
-                format!("Added {n} to the project")
-            };
+    app.ui.status = match add_media(app, &paths, add) {
+        Ok((n, longer)) => {
+            let what = if n == 1 { "Added".into() } else { format!("Added {n} files") };
+            let to = if add { "to the composition" } else { "to the project" };
+            longer.map_or_else(|| format!("{what} {to}"), |secs| format!("{what} {to}, now {secs:.0} seconds long"))
         }
-        Err(e) => app.ui.status = e.to_string(),
+        Err(e) => e,
+    };
+}
+
+/// Import `paths`, with `add` as layers of the open composition. A clip that runs past the
+/// composition's end makes it longer: a phone project starts at 15 seconds, and the rest of a
+/// video would silently be missing. Returns the number of files and the new length, if any.
+/// All of it is one undo step.
+pub(crate) fn add_media(app: &mut EffectcraftApp, paths: &[String], add: bool) -> Result<(usize, Option<f64>), String> {
+    let s = &mut app.session;
+    let before = s.project.clone();
+    let done = s.execute("mediaBrowser.import", json!({"paths": paths, "addToComp": add})).map_err(|e| e.to_string())?;
+    let n = done.get("items").and_then(|i| i.as_array()).map_or(paths.len(), |i| i.len());
+    let end = s.active_comp_id().filter(|_| add).and_then(|cid| {
+        let (old, new) = (before.comp(cid)?, s.project.comp(cid)?);
+        let end = new.layers.iter().filter(|l| old.layer(l.id).is_none()).map(|l| l.out_point).max()?;
+        (end > new.duration).then_some(end.seconds())
+    });
+    if let Some(secs) = end {
+        s.execute("comp.settings", json!({"duration": secs})).map_err(|e| e.to_string())?;
     }
+    s.collapse_undo("Import", &before);
+    Ok((n, end))
 }
 
 /// The part of `full` that the system bars, a display cutout and the keyboard leave free (Android;
@@ -1025,4 +1043,59 @@ fn plus_panel(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, st: &mut MState
         return;
     }
     embed(app, ui, sec.panel(), body);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A silent mono WAV of `secs` seconds.
+    fn wav(path: &std::path::Path, secs: u32) {
+        let (rate, len) = (8_000u32, 8_000 * 2 * secs);
+        let mut b = Vec::new();
+        b.extend(b"RIFF");
+        b.extend((36 + len).to_le_bytes());
+        b.extend(b"WAVEfmt ");
+        b.extend(16u32.to_le_bytes());
+        b.extend([1, 0, 1, 0]);
+        b.extend(rate.to_le_bytes());
+        b.extend((rate * 2).to_le_bytes());
+        b.extend([2, 0, 16, 0]);
+        b.extend(b"data");
+        b.extend(len.to_le_bytes());
+        b.resize(b.len() + len as usize, 0);
+        std::fs::write(path, b).unwrap();
+    }
+
+    /// A 54 second video in a new 15 second project was cut at 15 seconds.
+    #[test]
+    fn a_long_clip_makes_the_project_longer() {
+        let dir = std::env::temp_dir().join(format!("mobicraft-long-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (long, short) = (dir.join("long.wav"), dir.join("short.wav"));
+        wav(&long, 54);
+        wav(&short, 3);
+        let mut app = EffectcraftApp::new(effectcraft_host::session());
+        app.session.execute("comp.new", json!({"name": "Main", "width": 180, "height": 320, "duration": 15, "frameRate": 30})).unwrap();
+        let length = |app: &EffectcraftApp| {
+            let c = app.session.active_comp().unwrap();
+            (c.duration.seconds().round(), c.work_area.1.seconds().round(), c.layers.len())
+        };
+        let undo = app.session.history.undo.len();
+
+        assert_eq!(add_media(&mut app, &[short.to_string_lossy().into()], true).unwrap(), (1, None));
+        assert_eq!(length(&app), (15.0, 15.0, 1));
+
+        let (n, secs) = add_media(&mut app, &[long.to_string_lossy().into()], true).unwrap();
+        assert_eq!((n, secs.map(f64::round)), (1, Some(54.0)));
+        assert_eq!(length(&app), (54.0, 54.0, 2));
+        assert_eq!(app.session.history.undo.len(), undo + 2, "each import is one undo step");
+        app.session.undo();
+        assert_eq!(length(&app), (15.0, 15.0, 1));
+
+        // Only into the project: the composition stays as it is.
+        assert_eq!(add_media(&mut app, &[long.to_string_lossy().into()], false).unwrap(), (1, None));
+        assert_eq!(length(&app), (15.0, 15.0, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

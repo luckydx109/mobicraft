@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <b>Version 0.1.1</b> ·
+  <b>Version 0.1.2</b> ·
   <a href="#install">Install</a> ·
   <a href="#features">Features</a> ·
   <a href="#build-from-source">Build</a> ·
@@ -61,6 +61,8 @@ media is chosen through Android's own picker.
 - **The dial.** Tap any number, then drag the dial to change it precisely, or tap again to type.
 - **Tools follow the selection.** The bottom bar shows what fits a layer, a keyframe or a drawing tool.
 - **A steady playhead.** Time slides under it; pinch to zoom, hold a layer to reorder it.
+- **A preview that remembers.** Rendered frames are kept in one cache file per project. After an edit,
+  only the frames that changed render again; the green line on the timeline shows what is ready.
 - **Autosave.** Projects save themselves after each change. Undo and redo are always on screen.
 - **Portrait, landscape and tablets.** Every control stays clear of the status and navigation bars.
 
@@ -76,9 +78,10 @@ Android version.
 
 **Known limits**
 
-- The preview can freeze during playback on some phones. This is being fixed first.
 - Export runs while the app is open; leaving the app may stop it.
-- Video decoding runs in software, so 4K footage can be slow to preview.
+- Playback of 1080p and larger projects runs at reduced resolution; the paused picture is sharp. Heavy
+  compositions skip pictures until their frames are cached.
+- H.264 and HEVC footage decodes on the phone's video chip. Other formats decode in software.
 - Motion tracking and roto brush are left out of the phone interface on purpose.
 
 **Planned**

@@ -784,8 +784,20 @@ fn paint_ruler(ui: &Ui, app: &EffectcraftApp, comp: &Comp, r: Rect, x_of: &dyn F
             Stroke::NONE,
         ));
     }
-    // The composition's length.
-    p.rect_filled(Rect::from_min_max(pos2(x_of(0.0), r.max.y - 3.0 * u), pos2(x_of(dur), r.max.y)), 0.0, t.cache_green);
+    // The composition's length; green where its preview is ready to play.
+    let bar = |from: f64, to: f64, c: Color32| p.rect_filled(Rect::from_min_max(pos2(x_of(from), r.max.y - 3.0 * u), pos2(x_of(to), r.max.y)), 0.0, c);
+    bar(0.0, dur, t.separator);
+    let Some(cid) = app.session.active_comp_id() else { return };
+    let series = app.shown_series(cid);
+    let mut ready = app.frames.cached_frames(&series);
+    let opts = app.frame_opts(cid, f64::from(series.scale) / 1000.0);
+    ready.extend(app.frames.disk_frames(&app.render_source(), &series, comp.frame_rate.frame_at(comp.duration), &opts));
+    ready.sort_unstable();
+    for run in ready.chunk_by(|a, b| b - a <= 1) {
+        if let (Some(a), Some(b)) = (run.first(), run.last()) {
+            bar(*a as f64 / fps, ((b + 1) as f64 / fps).min(dur), t.cache_green);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

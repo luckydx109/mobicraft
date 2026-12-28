@@ -8,7 +8,6 @@
 
 use effectcraft_engine::media_browser as mb;
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Stroke, pos2, vec2};
-use serde_json::json;
 
 use crate::icons::Icon;
 use crate::mobile_kit as kit;
@@ -349,14 +348,16 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
     }
     if let Some(add_to_comp) = do_import {
         let add = add_to_comp && app.session.active_comp_id().is_some();
-        match app.session.execute("mediaBrowser.import", json!({"paths": st.sel, "addToComp": add})) {
-            Ok(v) => {
-                let n = v.get("items").and_then(|i| i.as_array()).map_or(st.sel.len(), |i| i.len());
+        match crate::mobile::add_media(app, &st.sel, add) {
+            Ok((n, longer)) => {
                 app.ui.status = if add { format!("Added {n} item(s) to the composition") } else { format!("Imported {n} item(s) to Project") };
+                if let Some(secs) = longer {
+                    app.ui.status += &format!(", now {secs:.0} seconds long");
+                }
                 st.sel.clear();
                 close = true;
             }
-            Err(e) => app.ui.status = e.to_string(),
+            Err(e) => app.ui.status = e,
         }
     }
     if close {

@@ -25,6 +25,21 @@ It follows the design in [`design/mobile/`](../design/mobile/DESIGN.md).
 - **Projects save themselves** about a second after each change (`mobile_home::keep_saved`), into
   `<app files>/Projects`. Exports are copied to the gallery (Android 10 and later).
 
+## Preview and its cache
+
+- **Playback never waits** (`live_preview.rs`): the clock and the sound go on, the viewer shows the newest
+  frame that is ready, and the gaps fill on later passes. It plays at a short side of at most 720
+  pixels. When even that falls 0.8 s behind, every frame shows as it renders and the sound is held.
+  When the sound is not ready, the picture starts without it.
+- **One file per project** (`frame_file.rs`, `<app data>/cache/projects/*.frames`): rendered frames are
+  written there, up to 512 MB a project and 1 GB together, and updated in place.
+- **After an edit only what changed renders again** (`crates/render/src/changed.rs`): the old and the
+  new project are compared, and frames that look the same keep their picture.
+- **Video chip** (`crates/media/src/hw_video.rs`, `android_codec.rs`): H.264 and HEVC decode through
+  Android's MediaCodec. The first picture is compared with the software decoder's, which also takes
+  over when the chip fails or stalls.
+- A clip longer than the composition makes the composition longer (`mobile::add_media`).
+
 ## Where the code is
 
 `crates/ui-egui/src/mobile.rs` (shell and layout), `mobile_kit.rs` (widgets), `mobile_timeline.rs`,
@@ -44,7 +59,9 @@ Each is marked `MOBILE-HOOK` or is listed here; everything else in those files i
 
 | File | Edit |
 |------|------|
-| `crates/ui-egui/src/lib.rs` | `pub mod mobile*;` lines; in `frame()` a `if mobile::active() { mobile::show(...) } else { …desktop… }` around the menu bar/header/dock; `mobile::toast_lift`; `Hooks.media_access` field |
+| `crates/ui-egui/src/lib.rs` | `pub mod mobile*;` lines; in `frame()` a `if mobile::active() { mobile::show(...) } else { …desktop… }` around the menu bar/header/dock; `mobile::toast_lift`; `Hooks.media_access` field; `Playback.live`, `advance_live`, `fill_file`, `follow_project_file` |
+| `crates/ui-egui/src/frames.rs` | the project's frame file: `set_file`, `note_edit`, `refile`, `pace_ms` |
+| `crates/media/src/pool.rs` | `with_deep_stack` for VP9 and AV1 (the video chip registers itself: `hw_video::register`) |
 | `crates/ui-egui/src/panels/viewer.rs` | three `MOBILE-HOOK`s: no breadcrumb row, no bottom bar when `mobile::active()` |
 | `crates/ui-egui/src/panels/timeline.rs` | `mobile` flag: toolbar row + narrower layer controls, touch pan/pinch, wider scroll bar, double-tap hook (`MOBILE-HOOK`), footer text |
 | `crates/ui-egui/src/icons.rs` | `Scissors`, `Duplicate`, `Undo`, `Redo` icons |
