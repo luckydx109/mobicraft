@@ -4,6 +4,9 @@ The phone UI is a separate layer on top of the desktop engine and panels. It is 
 Android (or with `EFFECTCRAFT_MOBILE_UI=1` on a desktop, to try it in a narrow window) and never
 changes how the desktop UI works.
 
+The next version of this UI is designed in [`design/mobile/`](../design/mobile/DESIGN.md); this page describes what is
+built today.
+
 ## Screens
 
 - **Home**: Welcome, New Project, Open Project, recent projects, a small Community & Social box
