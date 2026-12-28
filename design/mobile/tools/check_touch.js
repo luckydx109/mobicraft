@@ -39,7 +39,10 @@ async function gestures(browser, w, h) {
   await get(() => { ui.snap = false; });
 
   await start(); let r = await p.mid('.ruler'), a = await get(() => ui.f);
-  await p.touch([[r[0], r[1]]], [[r[0] + 40, r[1]]]); check(at + 'drag the ruler scrubs', (await get(() => ui.f)) !== a, a);
+  await p.touch([[r[0], r[1]]], [[r[0] + 40, r[1]]]); check(at + 'drag the ruler scrubs', (await get(() => ui.f)) < a, a);
+  { const t = await get(() => { const e = [...document.querySelectorAll('.trk[data-t]')].find((q) => +q.dataset.t !== ui.sel).getBoundingClientRect(); return [e.x + e.width / 2, e.y + e.height / 2]; }); a = await get(() => ui.f); const was = await get(() => ui.x0); await p.touch([t], [[t[0] - 40, t[1]]]); check(at + 'drag anywhere on the timeline scrubs', (await get(() => ui.f)) > a && (await get(() => ui.x0)) > was, a); }
+  if (await get(() => !!ui.names)) { const n = () => get(() => titleLayer().pr.pos.k.length), k0 = await n(); await get(() => { ui.focus = 'pos.0'; drawWork(); }); r = await p.mid('.corner .kb'); await p.tap(r[0], r[1]); check(at + 'the corner diamond adds a keyframe', (await n()) === k0 + 1, k0); await undo(); }
+  await get(() => seek(0));
   r = await p.mid('.time'); a = await get(() => ui.f); await p.touch([[r[0], r[1]]], [[r[0] + 28, r[1]]]); check(at + 'drag the time steps frames', (await get(() => ui.f)) - a > 0, await get(() => ui.f));
 
   const bar = () => get(() => { const l = titleLayer(), t = document.querySelector(`.trk[data-t="${l.id}"]`).getBoundingClientRect(); return { y: t.y + t.height / 2, a: t.x + fx2(l.in), b: t.x + fx2(l.out), z: ui.zoom }; });
@@ -66,7 +69,7 @@ async function gestures(browser, w, h) {
   if (sc > 20) { await p.touch([rows[1]], [[rows[1][0], rows[1][1] - 80]]); await wait(200); check(at + 'swipe scrolls the layers', (await get(() => document.querySelector('.tl-body').scrollTop)) > 5 && JSON.stringify(await order()) === JSON.stringify(a), sc); }
 
   await start(); const hs = () => get(async () => { await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok))); /* handles follow the next paint */ const c = document.querySelector('.stage').getBoundingClientRect(), g = (q) => [c.x + q[0], c.y + q[1]]; return { o: g(handles.o), rot: g(handles.rot), h: handles.hs.map(g) }; });
-  await get(() => { titleLayer().pr.scale.k = []; draw(); }); t0 = await title();
+  await get(() => { titleLayer().pr.scale.k = []; seek(titleLayer().in + 40); draw(); }); t0 = await title();
   let g = await hs(); await p.touch([[g.o[0], g.o[1] + 8]], [[g.o[0] + 30, g.o[1] + 38]]); t1 = await title(); check(at + 'drag in the preview moves', t1.pos[0] > t0.pos[0] && t1.pos[1] > t0.pos[1], [t0.pos, t1.pos]); await undo();
   g = await hs(); const c = g.h[2]; await p.touch([c], [[c[0] + (c[0] - g.o[0]) * 0.3, c[1] + (c[1] - g.o[1]) * 0.3]]); t1 = await title(); check(at + 'corner scales', t1.scale[0] > t0.scale[0] * 1.15, [t0.scale, t1.scale]); await undo();
   g = await hs(); await p.touch([g.rot], [[g.rot[0] + 30, g.rot[1] + 4]]); t1 = await title(); check(at + 'handle rotates', t1.rot > 5, t1.rot); await undo();
@@ -75,6 +78,7 @@ async function gestures(browser, w, h) {
 
   await start('transform'); r = await p.mid('.face'); await p.touch([[r[0], r[1]]], [[r[0] + 45, r[1]]]); t1 = await title(); check(at + 'dial changes the value', t1.pos[0] > t0.pos[0] && t1.pos[1] === t0.pos[1], [t0.pos, t1.pos]);
   check(at + 'one drag is one undo step', (await undo(), JSON.stringify((await title()).pos)) === JSON.stringify(t0.pos), await title());
+  r = await p.mid('.vb[data-n="pos.1"]'); t0 = await title(); await p.touch([[r[0], r[1]]], [[r[0] + 45, r[1]]]); t1 = await title(); check(at + 'dragging a number changes it', t1.pos[1] > t0.pos[1] && t1.pos[0] === t0.pos[0], [t0.pos, t1.pos]); await undo();
   if (await get(() => ui.mode !== 'tab')) { await get(() => seek(0)); r = await p.mid('.scrub'); a = 0; await p.touch([[r[0], r[1]]], [[r[0] + 50, r[1]]]); check(at + 'layer strip scrubs', (await get(() => ui.f)) > a, a); }
   r = await p.mid('.split'); a = await p.mid('.stage'); const side = w > h && h < 600; await p.touch([[r[0], r[1]]], [side ? [r[0] + 40, r[1]] : [r[0], r[1] + 60]]); o = await p.mid('.stage'); check(at + 'divider resizes', o[side ? 2 : 3] !== a[side ? 2 : 3], [a, o]);
 

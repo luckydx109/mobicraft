@@ -47,9 +47,13 @@ true, one accent (`--acc`), Inter for text, JetBrains Mono for numbers.
 | Timeline | two fingers | zoom in time |
 | Timeline | hold a layer's name, then drag / let go | reorder / choose several layers |
 | Timeline | drag a diamond | move a keyframe |
-| Ruler, layer strip | drag | scrub |
+| Timeline | drag anywhere except the selected bar or a diamond | scrub: the playhead stays in place and time slides under it |
+| Ruler | drag / tap | scrub / jump there |
+| Layer strip | drag | scrub |
+| Timeline, corner diamond | tap | add or remove a keyframe on the marked property; the arrows go to the next one |
 | Time | drag / tap | step frames / type a time |
-| Dial | drag, or tap the number | change a value, or type it |
+| Any number | drag it, or tap it | change the value, or put it on the dial and then type it |
+| Dial | drag | change the value |
 | Graph | drag a round handle | shape the easing |
 | Property name | tap | loop, wiggle, expression, follow another layer |
 | Preview, Transform open | drag the motion path or its middle dot | move or curve the path |
@@ -57,6 +61,19 @@ true, one accent (`--acc`), Inter for text, JetBrains Mono for numbers.
 | Preview, Camera open | drag | pan, orbit, dolly or roll |
 
 When a row is reordered, move the row; do not rebuild the list under the finger, or the phone drops the touch.
+
+## What the After Motion recording changed (28 December 2026)
+Looked at through stills of the person's recording; ideas only.
+
+| After Motion | Here |
+|---|---|
+| Playhead stays in place, the timeline slides | taken over: any drag on the timeline scrubs, so the small ruler is no longer the only way |
+| `‹ ◇ ›` always in the timeline's corner once a layer is chosen | taken over; the marked row shows which property it keys |
+| Each value is a wheel in its own row, no choosing first | taken over: drag the number itself; the big dial stays for fine work |
+| New project to editor: 5 taps with media review and trim | 2 taps, media is added later from Add |
+| Property rows about 26 dp high, tool names cut off | 40 to 46 dp rows, names readable |
+| Settings, preview quality, layer view and quick tools spread over dialogs | one More menu and one preview menu |
+| Plan and sign-up screens before the editor | none |
 
 ## Left out on purpose
 Motion and camera tracking, Roto Brush, warp stabilizer, face tracking, content-aware fill, Mocha,

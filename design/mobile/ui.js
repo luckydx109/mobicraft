@@ -125,6 +125,8 @@ function thumb(a) {
 }
 const wave = (pk) => { const n = pk.length; return `<svg class="wv" viewBox="0 0 ${n} 100" preserveAspectRatio="none" aria-hidden="true"><path d="M0 50${pk.map((p, i) => `L${i} ${50 - p * 46}`).join('')}L${n} 50${[...pk].reverse().map((p, i) => `L${n - i} ${50 + p * 46}`).join('')}Z"/></svg>`; };
 const laneW = () => Math.max(60, ($('.ruler', app)?.clientWidth || 240));
+/** The playhead stays at this place in the lane and time slides under it, so any drag on the timeline scrubs. */
+const headX = () => Math.round(laneW() * 0.32), hold = () => { ui.x0 = ui.f - headX() / ui.zoom; };
 const fx2 = (f) => (f - ui.x0) * ui.zoom; // frame -> px in the lane
 const layerKeys = (l) => [...new Set([...Object.values(l.pr), ...l.fx.flatMap((e) => Object.values(e.p)), ...l.masks.flatMap((m) => Object.values(m.p))].flatMap((p) => p.k.map((k) => k.t)))];
 const NAMES = { anchor: 'Anchor Point', pos: 'Position', scale: 'Scale', rot: 'Rotation', op: 'Opacity', z: 'Z Position', rx: 'X Rotation', ry: 'Y Rotation', size: 'Font Size', track: 'Tracking', lead: 'Leading', sw: 'Stroke Width', reveal: 'Reveal', sw_: 'Stroke Width', w: 'Width', h: 'Height', round: 'Roundness', points: 'Points', trim0: 'Trim Start', trim1: 'Trim End', vol: 'Volume', zoom: 'Zoom', focus: 'Focus Distance', blur: 'Blur Level', ox: 'Orbit Up', oy: 'Orbit Around', num: 'Number', along: 'Path Offset', gang: 'Gradient Angle', rep: 'Copies', repx: 'Copy Offset', repr: 'Copy Rotation', reps: 'Copy Scale', path: 'Path', at: 'Map Centre', mz: 'Map Zoom', route: 'Route', grow: 'Build Up' };
@@ -136,19 +138,23 @@ function subRows(l) {
   return rows;
 }
 const show = (v) => (Array.isArray(v) && (Array.isArray(v[0]) || !v.length) ? `${v.length} points` : Array.isArray(v) ? v.map((x) => fmt(Math.round(x))).join(', ') : typeof v === 'number' ? fmt(v) : v);
+/** The property that the keyframe button in the timeline's corner works on: the one last touched, else Position. */
+function keyAt() { const l = sel(); if (!l) return null; for (const p of [ui.focus, 'pos.0', 'vol']) { const q = p && propAt(p, l); if (q && q.p) return p; } return null; }
+const keyBtn = () => { const p = keyAt(), q = propAt(p).p; return `<button class="kb${q.k.length ? ' has' : ''}${q.k.some((x) => x.t === ui.f) ? ' at' : ''}" data-a="key|${p}" data-k="${p}" aria-label="Add or remove a keyframe here"></button>`; };
 function drawTimeline(host) {
+  hold(); ui.drawn = ui.x0;
   const c = comp(), was = $('.tl-body', host)?.scrollTop || 0;
   const rows = c.layers.filter((l) => !(ui.shy && l.shy)).map((l) => {
     const on = l.id === ui.sel || !!ui.many?.has(l.id), a = l.asset && asset(l.asset), op = ui.open.has(l.id), x = fx2(l.in), w = Math.max(4, (l.out - l.in) * ui.zoom);
     const fill = a && a.kind !== 'audio' ? `<i style="background-image:url(${thumb(a)})"></i>` : a ? wave(beatPeaks) : '';
     const grips = on && !ui.many && !l.lock ? `<span class="hd l" style="left:${x - 0}px" data-g="in"></span><span class="hd r" style="left:${x + w - 22}px" data-g="out"></span>` : '';
-    let s = `<div class="tr${on ? ' sel' : ''}${l.on ? '' : ' off'}" data-l="${l.id}"><div class="nm"><button class="tw${op ? ' op' : ''}" data-a="twirl|${l.id}" aria-label="Show properties of ${esc(l.name)}" aria-expanded="${op}">${ic('fwd')}</button><button class="nb" data-a="pick|${l.id}" style="color:${on ? 'var(--ink)' : ''}"><i style="color:color-mix(in srgb, ${l.color} 62%, white)">${ic(TYPES[l.type].icon)}</i><span>${esc(l.name)}</span></button><button class="eye" data-a="eye|${l.id}" aria-label="Show or hide ${esc(l.name)}" aria-pressed="${l.on}">${ic(l.lock ? 'lock' : l.on ? 'eye' : 'eyeoff')}</button></div><div class="trk" data-t="${l.id}"><div class="bar" style="left:${x}px;width:${w}px;background:${l.color}">${fill}</div>${grips}${l.marks.map((m) => `<b class="lm" style="left:${fx2(l.in + m.t)}px"></b>`).join('')}${layerKeys(l).map((t) => `<b class="kd" style="left:${fx2(t)}px"></b>`).join('')}</div></div>`;
-    if (op) s += subRows(l).map(([path, name, p]) => `<div class="tr sub" data-l="${l.id}"><div class="nm"><button class="nb" data-a="focus|${l.id}|${path}"><span>${esc(name)}</span><output data-v="${l.id}|${path}">${show(val(p, ui.f))}</output></button></div><div class="trk" data-t="${l.id}" data-p="${path}">${p.k.map((k) => `<b class="kf${k.e === 'hold' ? ' hold' : k.e.join() === EASE.linear.join() ? ' lin' : ''}${ui.keys.some((q) => q.l === l.id && q.p === path && q.t === k.t) ? ' on' : ''}" style="left:${fx2(k.t)}px"></b>`).join('')}</div></div>`).join('');
+    let s = `<div class="tr${on ? ' sel' : ''}${l.on ? '' : ' off'}" data-l="${l.id}"><div class="nm"><button class="tw${op ? ' op' : ''}" data-a="twirl|${l.id}" aria-label="Show properties of ${esc(l.name)}" aria-expanded="${op}">${ic('fwd')}</button><button class="nb" data-a="pick|${l.id}" style="color:${on ? 'var(--ink)' : ''}"><i style="color:color-mix(in srgb, ${l.color} 62%, white)">${ic(TYPES[l.type].icon)}</i><span>${esc(l.name)}</span></button><button class="eye" data-a="eye|${l.id}" aria-label="Show or hide ${esc(l.name)}" aria-pressed="${l.on}">${ic(l.lock ? 'lock' : l.on ? 'eye' : 'eyeoff')}</button></div><div class="trk" data-t="${l.id}"><div class="sl"><div class="bar" style="left:${x}px;width:${w}px;background:${l.color}">${fill}</div>${grips}${l.marks.map((m) => `<b class="lm" style="left:${fx2(l.in + m.t)}px"></b>`).join('')}${layerKeys(l).map((t) => `<b class="kd" style="left:${fx2(t)}px"></b>`).join('')}</div></div></div>`;
+    if (op) s += subRows(l).map(([path, name, p]) => `<div class="tr sub${l.id === ui.sel && keyAt() === path ? ' fo' : ''}" data-l="${l.id}"><div class="nm"><button class="nb" data-a="focus|${l.id}|${path}"><span>${esc(name)}</span><output data-v="${l.id}|${path}">${show(val(p, ui.f))}</output></button></div><div class="trk" data-t="${l.id}" data-p="${path}"><div class="sl">${p.k.map((k) => `<b class="kf${k.e === 'hold' ? ' hold' : k.e.join() === EASE.linear.join() ? ' lin' : ''}${ui.keys.some((q) => q.l === l.id && q.p === path && q.t === k.t) ? ' on' : ''}" style="left:${fx2(k.t)}px"></b>`).join('')}</div></div></div>`).join('');
     return s;
   }).join('');
-  host.innerHTML = `<div class="tl${ui.names ? '' : ' nn'}"><div class="tl-head"><div class="corner">${ib('names', 'names', 'Show or hide layer names', { on: ui.names })}${ui.names ? ib('zoom|0.7', 'minus', 'Zoom out in time') + ib('zoom|1.42', 'plus', 'Zoom in in time') : ''}</div><div class="ruler" aria-label="Time ruler, drag to scrub"><canvas></canvas></div></div><div class="tl-body">${rows || '<p class="empty">This composition is empty. Tap Add to bring in a photo, video, text or shape.</p>'}</div><div class="lane"><div class="ph"></div></div></div>`;
+  host.innerHTML = `<div class="tl${ui.names ? '' : ' nn'}"><div class="tl-head"><div class="corner">${ib('names', 'names', 'Show or hide layer names', { on: ui.names })}${!ui.names ? '' : keyAt() ? ib('nk|-1', 'prevk', 'Previous keyframe') + keyBtn() + ib('nk|1', 'nextk', 'Next keyframe') : ib('zoom|0.7', 'minus', 'Zoom out in time') + ib('zoom|1.42', 'plus', 'Zoom in in time')}</div><div class="ruler" aria-label="Time ruler, drag to scrub"><canvas></canvas></div></div><div class="tl-body">${rows || '<p class="empty">This composition is empty. Tap Add to bring in a photo, video, text or shape.</p>'}</div><div class="lane"><div class="ph"></div></div></div>`;
   $('.tl-body', host).scrollTop = was;
-  drawRuler(); placeHead();
+  placeHead();
 }
 function hidpi(cv) { const d = Math.min(2, devicePixelRatio || 1), w = cv.clientWidth, h = cv.clientHeight; if (cv.width !== Math.round(w * d) || cv.height !== Math.round(h * d)) { cv.width = Math.round(w * d); cv.height = Math.round(h * d); } const x = cv.getContext('2d'); x.setTransform(d, 0, 0, d, 0, 0); x.clearRect(0, 0, w, h); return [x, w, h]; }
 function drawRuler() {
@@ -162,9 +168,9 @@ function drawRuler() {
   }
   for (const m of c.markers) { const p = fx2(m.t); x.fillStyle = '#d9c26a'; x.beginPath(); x.moveTo(p - 5, 20); x.lineTo(p + 5, 20); x.lineTo(p + 5, 27); x.lineTo(p, 32); x.lineTo(p - 5, 27); x.fill(); }
 }
-function placeHead() { const p = $('.ph', app); if (p) p.style.transform = `translateX(${fx2(ui.f)}px)`; }
-const maxX0 = () => Math.max(0, comp().dur - (laneW() - 30) / ui.zoom);
-function fitTime() { ui.zoom = clamp((laneW() - 16) / comp().dur, 0.05, 40); ui.x0 = 0; }
+function placeHead() { const p = $('.ph', app); if (!p) return; hold(); p.style.transform = `translateX(${headX()}px)`; $('.tl-body', app).style.setProperty('--slide', `${(ui.drawn - ui.x0) * ui.zoom}px`); drawRuler(); }
+const minZoom = () => (laneW() - headX() - 12) / comp().dur;
+function fitTime() { ui.zoom = clamp(minZoom(), 0.05, 40); }
 
 // ---- panels
 function row(path, label, o = {}) {
@@ -384,7 +390,7 @@ function tick() {
   app.querySelectorAll('[data-v]').forEach((b) => { const [id, p] = b.dataset.v.split('|'), q = propAt(p, lay(+id)); if (q && q.p) b.textContent = show(val(q.p, ui.f)); });
   paint();
 }
-function seek(f) { ui.f = clamp(Math.round(f), 0, comp().dur - 1); for (const a of ASSETS) if (a.el && a.kind === 'video' && !ui.playing) { const l = comp().layers.find((q) => q.asset === a.id); if (l) a.el.currentTime = Math.min(a.dur, srcTime(l, ui.f, comp().fps)); } const x = fx2(ui.f), w = laneW(); if ($('.ruler', app) && (x < 0 || x > w - 20)) { ui.x0 = clamp(ui.f - (x < 0 ? 40 : w - 60) / ui.zoom, 0, maxX0()); drawWork(); } tick(); }
+function seek(f) { ui.f = clamp(Math.round(f), 0, comp().dur - 1); for (const a of ASSETS) if (a.el && a.kind === 'video' && !ui.playing) { const l = comp().layers.find((q) => q.asset === a.id); if (l) a.el.currentTime = Math.min(a.dur, srcTime(l, ui.f, comp().fps)); } tick(); }
 
 // ------------------------------------------------------------------ playback
 let t0 = 0, f0 = 0; const sounds = {};
@@ -399,7 +405,6 @@ function loop(now) {
   if (f >= c.dur) { if (!ui.loop) { ui.f = c.dur - 1; tick(); return play(false); } t0 = now; f0 = 0; f = 0; Object.values(sounds).forEach((s) => s.pause()); }
   ui.f = Math.floor(f);
   for (const l of c.layers) { const a = l.asset && asset(l.asset); if (!a || (a.kind !== 'audio' && !a.el)) continue; const el = a.kind === 'audio' ? sound(a) : a.el, live = l.on && ui.f >= l.in && ui.f < l.out; if (!live) { if (!el.paused) el.pause(); continue; } const t = srcTime(l, f, c.fps); el.volume = clamp(10 ** (val(l.pr.vol, ui.f) / 20) * (l.fadeIn ? clamp((f - l.in) / l.fadeIn, 0, 1) : 1) * (l.fadeOut ? clamp((l.out - f) / l.fadeOut, 0, 1) : 1), 0, 1); el.playbackRate = clamp(l.speed / 100, 0.1, 8); if (el.paused) { el.currentTime = t; el.play().catch(() => {}); } else if (Math.abs(el.currentTime - t) > 0.25) el.currentTime = t; }
-  const x = fx2(ui.f), w = laneW(); if ($('.ruler', app) && (x > w - 12 || x < 0)) { ui.x0 = clamp(ui.f - 10 / ui.zoom, 0, maxX0()); drawWork(); }
   tick(); requestAnimationFrame(loop);
 }
 
@@ -428,7 +433,7 @@ const A = {
   goto(t) { if (t === undefined) { ui.typed = ''; ui.sheet = 'goto'; draw(); } else seek(+t); },
   gt(k) { if (k === 'Start') return A.closesheet(), seek(0); if (k === 'End') return A.closesheet(), seek(comp().dur - 1); ui.typed = k === '⌫' ? (ui.typed || '').slice(0, -1) : ((ui.typed || '') + k).slice(-6); drawOver(); },
   gtok() { const c = comp(), s = (ui.typed || '').padStart(6, '0'), f = ui.typed ? (+s.slice(0, 2) * 60 + +s.slice(2, 4)) * c.fps + +s.slice(4) : ui.f; A.closesheet(); seek(f); },
-  zoom(k) { const w = laneW(), at = clamp(fx2(ui.f), 0, w), f = ui.x0 + at / ui.zoom; ui.zoom = clamp(ui.zoom * +k, (w - 16) / comp().dur / 1.01, 40); ui.x0 = clamp(f - at / ui.zoom, 0, maxX0()); drawWork(); },
+  zoom(k) { ui.zoom = clamp(ui.zoom * +k, minZoom() / 1.01, 40); drawWork(); },
   names() { ui.names = 1 - ui.names; draw(); }, twirl(id) { id = +id; ui.open.has(id) ? ui.open.delete(id) : ui.open.add(id); drawWork(); },
   pick(id) { if (ui.many) return A.manytap(id); ui.sel = +id === ui.sel && !ui.keys.length ? null : +id; ui.keys = []; if (!ui.sel) ui.panel = null; draw(); }, eye(id) { act('Show or hide layer', () => { const l = lay(+id); if (l.lock) l.lock = false; else l.on = !l.on; }, false); },
   focus(id, path) { ui.sel = +id; ui.keys = []; ui.panel = path.startsWith('fx') ? 'effects' : path === 'vol' ? 'audio' : ['size', 'track', 'lead', 'sw', 'reveal', 'num', 'along'].includes(path) ? 'text' : sel().type === 'camera' ? 'camera' : ['map', 'chart'].includes(sel().type) && path in { w: 1, h: 1, at: 1, 'at.0': 1, mz: 1, route: 1, grow: 1 } ? sel().type : ['w', 'h', 'sw_', 'round', 'points', 'trim0', 'trim1', 'gang', 'rep', 'repx.0', 'repr', 'reps', 'path'].includes(path) ? 'shape' : 'transform'; ui.focus = path; if (path.startsWith('fx')) { const e = sel().fx.find((q) => q.id === +path.split('.')[1]); if (e) e.open = true; } draw(); },
@@ -512,16 +517,17 @@ app.addEventListener('pointerdown', (e) => {
   if (pts.size === 2 && drag && (drag.t === 'stage' || drag.t === 'trk' || drag.t === 'ruler')) { if (pending) { const w = JSON.parse(pending.was); pending = null; if (drag.moved && drag.t !== 'ruler') { P.comps = w.comps; } } const [a, b] = [...pts.values()]; drag = { t: drag.t === 'stage' ? 'pinch' : 'tpinch', d: Math.hypot(a[0] - b[0], a[1] - b[1]) || 1, m: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], v: { ...ui.view }, z: ui.zoom, x0: ui.x0 }; return; }
   if (pts.size > 1) return;
   const start = (t, el, o = {}) => { const [x, y, k] = loc(e, el); drag = { t, el, x, y, k, id: e.pointerId, moved: false, ...o }; try { app.setPointerCapture?.(e.pointerId); } catch (x) {} };
-  if (on('.ruler')) { start('ruler', on('.ruler')); if (ui.playing) play(false); seek(ui.x0 + drag.x / ui.zoom); }
+  if (on('.ruler')) { if (ui.playing) play(false); start('ruler', on('.ruler'), { f: ui.f }); }
   else if (on('.scrub')) { start('scrub', on('.scrub')); if (ui.playing) play(false); seek(((drag.x - 14) / (on('.scrub').clientWidth - 28)) * (comp().dur - 1)); }
   else if (on('.split')) start('split', app, { s0: parseFloat(getComputedStyle(app).getPropertyValue('--stage')) });
   else if (on('.face')) start('dial', on('.face'), { v: getNum(ui.focus) });
+  else if (on('.vb[data-n]')) start('dial', on('.vb'), { n: on('.vb').dataset.n });
   else if (on('.time')) start('time', on('.time'), { f: ui.f });
   else if (on('.sv')) { start('sv', on('.sv')); colDrag(e); } else if (on('.hue')) { start('hue', on('.hue')); colDrag(e); }
   else if (on('.graph')) { start('graph', on('.graph')); if (G?.hs) { const i = G.hs.map((h) => Math.hypot(h[0] - drag.x, h[1] - drag.y)); const n = i[0] < i[1] ? 0 : 1; if (i[n] < 34) { drag.h = n; begin('Change easing'); } } }
   else if (on('.stage')) startStage(e, start, on('.stage'));
   else if (on('.trk')) {
-    const el = on('.trk'), l = lay(+el.dataset.t); start('trk', el, { l, x0: ui.x0 }); const path = el.dataset.p;
+    const el = on('.trk'), l = lay(+el.dataset.t); start('trk', el, { l, f: ui.f }); const path = el.dataset.p;
     if (path) { const p = propAt(path, l).p, k = p.k.reduce((a, b) => (!a || Math.abs(fx2(b.t) - drag.x) < Math.abs(fx2(a.t) - drag.x) ? b : a), null); if (k && Math.abs(fx2(k.t) - drag.x) < 20) Object.assign(drag, { key: k, p, path, was: k.t }); }
     else if (ui.many?.has(l.id) && !l.lock) { drag.g = 'move'; drag.io = [l.in, l.out]; }
     else if (l.id === ui.sel && !l.lock) { const a = fx2(l.in), b = fx2(l.out), x = drag.x; drag.g = Math.abs(x - a - 6) < 24 && x < (a + b) / 2 ? 'in' : Math.abs(x - b + 6) < 24 ? 'out' : x > a && x < b ? 'move' : null; drag.io = [l.in, l.out]; }
@@ -543,15 +549,15 @@ app.addEventListener('pointermove', (e) => {
   if (drag.t === 'pinch' || drag.t === 'tpinch') {
     if (pts.size < 2) return; const [a, b] = [...pts.values()], k = app.getBoundingClientRect().width / app.offsetWidth, z = Math.hypot(a[0] - b[0], a[1] - b[1]) / drag.d, m = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
     if (drag.t === 'pinch') { const nz = clamp(drag.v.z * z, 0.4, 12); ui.view = { z: Math.abs(nz - 1) < 0.04 ? 1 : nz, x: drag.v.x * (nz / drag.v.z) + (m[0] - drag.m[0]) / k, y: drag.v.y * (nz / drag.v.z) + (m[1] - drag.m[1]) / k }; paint(); }
-    else { const r = $('.ruler', app).getBoundingClientRect(), at = (drag.m[0] - r.left) / k; ui.zoom = clamp(drag.z * z, (laneW() - 16) / comp().dur / 1.01, 40); ui.x0 = clamp(drag.x0 + at / drag.z - ((m[0] - r.left) / k) / ui.zoom, 0, maxX0()); drawWork(); }
+    else { ui.zoom = clamp(drag.z * z, minZoom() / 1.01, 40); drawWork(); }
     return;
   }
   if (e.pointerId !== drag.id) return; const el = drag.el.isConnected ? drag.el : null, k = drag.k; let x, y; if (el) [x, y] = loc(e, el); else { drag.cx ??= e.clientX; x = drag.lx + (e.clientX - drag.cx) / k; y = drag.y; } drag.lx = x; if (el) drag.cx = e.clientX;
   const dx = x - drag.x, dy = y - drag.y; if (!drag.moved && Math.hypot(dx, dy) < 5) return; const first = !drag.moved; drag.moved = true;
   switch (drag.t) {
-    case 'ruler': seek(ui.x0 + x / ui.zoom); break; case 'scrub': seek(((x - 14) / (drag.el.clientWidth - 28)) * (comp().dur - 1)); break; case 'time': if (ui.playing) play(false); seek(drag.f + Math.round(dx / 7)); break;
+    case 'ruler': seek(drag.f - dx / ui.zoom); break; case 'scrub': seek(((x - 14) / (drag.el.clientWidth - 28)) * (comp().dur - 1)); break; case 'time': if (ui.playing) play(false); seek(drag.f + Math.round(dx / 7)); break;
     case 'split': ui.split[ui.mode] = clamp((drag.s0 + (ui.mode === 'land' ? dx : dy)) / ui.free, 0.1, 0.9); layout(); paint(); drawRuler(); drawScrub(); drawGraph(); break;
-    case 'dial': { const r = R[ui.focus]; if (first) begin(`Change ${r.label.toLowerCase()}`); putNum(ui.focus, drag.v + Math.round(-dx / 9 * 4) / 4 * r.step * ui.mul * -1); tick(); break; }
+    case 'dial': { if (first && drag.n) { ui.focus = drag.n; drag.v = getNum(drag.n); app.querySelectorAll('.vb[data-n]').forEach((b) => b.classList.toggle('fo', b === drag.el)); } const r = R[ui.focus]; if (first) begin(`Change ${r.label.toLowerCase()}`); putNum(ui.focus, drag.v + Math.round(-dx / 9 * 4) / 4 * r.step * ui.mul * -1); tick(); break; }
     case 'sv': case 'hue': colDrag(e); break;
     case 'graph': if (drag.h === undefined) { if (G?.k) { const a = G.k[0].t, b = G.k[G.k.length - 1].t; seek(a + ((x - G.X(a)) / (G.X(b) - G.X(a))) * (b - a)); } } else if (G?.seg) { const u = clamp((x - G.x0) / (G.x1 - G.x0), 0, 1), v = G.y(y), q = G.seg.e; q[drag.h * 2] = u; if (v !== null) q[drag.h * 2 + 1] = clamp(v, -1.5, 2.5); drawGraph(); paint(); } break;
     case 'hold': clearTimeout(drag.timer); drag = null; break;
@@ -566,7 +572,7 @@ function dragTrack(dx, first) {
   if (drag.key) { if (first) begin('Move keyframe'); const t = clamp(snapF(drag.was + df), 0, c.dur - 1); if (t !== drag.key.t && !drag.p.k.some((k) => k !== drag.key && k.t === t)) { drag.key.t = t; drag.p.k.sort((a, b) => a.t - b.t); ui.keys = [{ l: l.id, p: drag.path, t }]; } }
   else if (drag.g === 'move') { if (first) begin('Move layer'); const len = drag.io[1] - drag.io[0]; let t = snapF(drag.io[0] + df, l.id); const e = snapF(drag.io[1] + df, l.id); if (t === Math.round(drag.io[0] + df) && e !== Math.round(drag.io[1] + df)) t = e - len; const d = t - l.in; if (d) for (const q of ui.many?.has(l.id) ? c.layers.filter((k) => ui.many.has(k.id) && !k.lock) : [l]) shift(q, d); }
   else if (drag.g === 'in') { if (first) begin('Trim layer'); l.in = clamp(snapF(drag.io[0] + df, l.id), -c.dur * 4, l.out - 1); } else if (drag.g === 'out') { if (first) begin('Trim layer'); l.out = Math.max(l.in + 1, snapF(drag.io[1] + df, l.id)); }
-  else ui.x0 = clamp(drag.x0 - df, 0, maxX0());
+  else { if (ui.playing) play(false); return seek(drag.f - df); }
   drawWork(); paint();
 }
 function dragStage(x, y, dx, dy, first) {
@@ -585,7 +591,8 @@ function up(e) {
   if (d.t === 'order') { if (!d.moved && e.type !== 'pointercancel') { commit(); hush = performance.now() + 250; return A.manyon(d.l); } commit(); hush = performance.now() + 250; return draw(); }
   if (d.moved) { hush = performance.now() + 250; if (pending && ui.sheet !== 'color') { commit(); draw(); } else if (d.t === 'split' || d.t === 'dial') draw(); return; }
   if (e.type === 'pointercancel') { if (pending && ui.sheet !== 'color') commit(); return; }
-  if (d.t === 'trk') { if (d.key) { ui.sel = d.l.id; ui.keys = [{ l: d.l.id, p: d.path, t: d.key.t }]; seek(d.key.t); draw(); } else if (ui.many) A.manytap(d.l.id); else { ui.keys = []; if (ui.sel !== d.l.id) { ui.sel = d.l.id; draw(); } else seek(ui.x0 + d.x / ui.zoom), draw(); } }
+  if (d.t === 'ruler') seek(ui.x0 + d.x / ui.zoom);
+  else if (d.t === 'trk') { if (d.key) { ui.sel = d.l.id; ui.keys = [{ l: d.l.id, p: d.path, t: d.key.t }]; seek(d.key.t); draw(); } else if (ui.many) A.manytap(d.l.id); else { ui.keys = []; if (ui.sel !== d.l.id) { ui.sel = d.l.id; draw(); } else seek(ui.x0 + d.x / ui.zoom), draw(); } }
   else if (d.t === 'stage' && d.do) { if (pending) commit(); draw(); }
   else if (d.t === 'stage' && !ui.full) { if (d.g === 'view' || d.g === 'move') { const h = hitLayer(d.x, d.y), c = comp(); if (h && h.id !== ui.sel) ui.sel = h.id; else if (!h) { ui.sel = null; ui.panel = null; } else if (d.g === 'move' && performance.now() - (up.last || 0) < 320) { ui.panel = h.type === 'text' ? 'text' : h.type === 'shape' ? 'shape' : 'transform'; } up.last = performance.now(); ui.keys = []; void c; draw(); } else if (pending) commit(); }
   else if (d.t === 'stage') A.full();
@@ -594,7 +601,7 @@ function up(e) {
 app.addEventListener('pointerup', up); app.addEventListener('pointercancel', up);
 app.addEventListener('touchmove', (e) => { if (drag && drag.t === 'order') e.preventDefault(); }, { passive: false });
 app.addEventListener('contextmenu', (e) => { if (!e.target.closest('input, textarea')) e.preventDefault(); });
-app.addEventListener('wheel', (e) => { if (e.target.closest('.trk, .ruler') && (e.ctrlKey || e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY))) { e.preventDefault(); if (e.ctrlKey) A.zoom(e.deltaY < 0 ? 1.15 : 0.87); else { ui.x0 = clamp(ui.x0 + (e.deltaX || e.deltaY) / ui.zoom, 0, maxX0()); drawWork(); } } else if (e.target.closest('.stage')) { e.preventDefault(); ui.view.z = clamp(ui.view.z * (e.deltaY < 0 ? 1.12 : 0.89), 0.4, 12); paint(); } else { const s = e.target.closest('.dk-s, .chips, .asp'); if (s && ui.mode !== 'land') s.scrollLeft += e.deltaY; } }, { passive: false });
+app.addEventListener('wheel', (e) => { if (e.target.closest('.trk, .ruler') && (e.ctrlKey || e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY))) { e.preventDefault(); if (e.ctrlKey) A.zoom(e.deltaY < 0 ? 1.15 : 0.87); else seek(ui.f + (e.deltaX || e.deltaY) / ui.zoom); } else if (e.target.closest('.stage')) { e.preventDefault(); ui.view.z = clamp(ui.view.z * (e.deltaY < 0 ? 1.12 : 0.89), 0.4, 12); paint(); } else { const s = e.target.closest('.dk-s, .chips, .asp'); if (s && ui.mode !== 'land') s.scrollLeft += e.deltaY; } }, { passive: false });
 document.addEventListener('keydown', (e) => { if (e.target.closest('input, textarea')) return; const m = e.ctrlKey || e.metaKey; if (e.key === ' ' && !e.target.closest('button')) { e.preventDefault(); play(); } else if (m && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? A.redo() : A.undo(); } else if (e.key === 'ArrowLeft') A.step(-1); else if (e.key === 'ArrowRight') A.step(1); else if (e.key === 'Escape') { if (ui.sheet) A.closesheet(); else if (ui.page) A.editor(); else if (ui.panel) A.panel(''); } else if (e.key === 'Delete' && ui.sel) ui.keys.length ? A.delkeys() : A.del(); });
 
 // ------------------------------------------------------------------ the desk around the phone
