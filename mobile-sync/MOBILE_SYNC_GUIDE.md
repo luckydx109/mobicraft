@@ -46,7 +46,7 @@ software Vulkan driver (`mesa-vulkan-drivers`, `VK_ICD_FILENAMES=/usr/share/vulk
 Only in the phone project (never in PC): `crates/ui-egui/src/mobile*.rs`, `crates/ui-egui/tests/ui_mobile.rs`,
 `apps/effectcraft/src/lib.rs` + `storage_access.rs`, `apps/effectcraft-android/` (manifest, `MainActivity.java`),
 `build_desktop_android.ps1`, `crates/mobile/` (unused, excluded from the workspace), `docs/MOBILE_UI.md`,
-`docs/mobile_architecture/`, `docs/parity.md`, `MOBILE_SYNC_NOTES.md`, `README_MOBIEFFECTS.md`, `mobile-sync/`.
+`docs/mobile_architecture/`, `docs/parity.md`, `MOBILE_SYNC_NOTES.md`, `mobile-sync/`.
 
 ## The hook files (PC files the phone project edits; copies of the PC originals are in `pc-base/`)
 | File | Phone edit |

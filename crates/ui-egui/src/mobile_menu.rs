@@ -17,13 +17,22 @@ type Chosen = Option<(String, Value)>;
 /// Entries the phone app does not offer: the motion-tracking features that were removed on
 /// purpose, and desktop-only actions that need a native file manager, scripting or a dock layout.
 pub fn hidden(e: &effectcraft_engine::menus::MenuEntry) -> bool {
-    const IDS: [&str; 10] = [
+    const IDS: [&str; 18] = [
         "file.installScript",
         "file.installScriptUIPanel",
         "file.runScript",
         "file.revealInFinder",
         "file.watchFolder",
         "app.quit",
+        // The PC program's own pages and links: this app has its own About on Home.
+        "app.about",
+        "help.discord",
+        "help.reportIssue",
+        "help.website",
+        "help.appPage",
+        "help.github",
+        "help.inAppTutorials",
+        "help.onlineTutorials",
         "file.importVanishingPoint",
         "window.resetWorkspace",
         "window.saveWorkspace",
@@ -45,7 +54,10 @@ pub fn menu_tree(app: &mut EffectcraftApp, ui: &mut Ui, width: f32, u: f32, node
         match n {
             MenuNode::Separator => {
                 let (r, _) = ui.allocate_exact_size(vec2(width, 9.0 * u), Sense::hover());
-                ui.painter().line_segment([pos2(r.min.x + 12.0 * u + indent, r.center().y), pos2(r.max.x - 12.0 * u, r.center().y)], egui::Stroke::new(1.0, t.separator));
+                ui.painter().line_segment(
+                    [pos2(r.min.x + 12.0 * u + indent, r.center().y), pos2(r.max.x - 12.0 * u, r.center().y)],
+                    egui::Stroke::new(1.0, t.separator),
+                );
             }
             MenuNode::Item(e) if hidden(e) => {}
             MenuNode::Item(e) => {
@@ -68,11 +80,23 @@ pub fn menu_tree(app: &mut EffectcraftApp, ui: &mut Ui, width: f32, u: f32, node
                 if entries.is_empty()
                     && let Some(msg) = empty
                 {
-                    kit::list_row(app, ui, width, 40.0 * u, None, &msg, None, None, false, &format!("mobile.menu.{key}.{name}.empty"), u);
+                    kit::list_row(app, ui, width, 40.0 * u, None, msg, None, None, false, &format!("mobile.menu.{key}.{name}.empty"), u);
                 }
                 for (j, e) in entries.iter().enumerate().filter(|(_, e)| !hidden(e)) {
                     let id = format!("mobile.menu.{key}.{name}.{j}");
-                    if kit::list_row(app, ui, width - indent, 46.0 * u, None, &e.label, None, menus::entry_checked(app, e), menus::entry_enabled(app, e), &id, u) {
+                    if kit::list_row(
+                        app,
+                        ui,
+                        width - indent,
+                        46.0 * u,
+                        None,
+                        &e.label,
+                        None,
+                        menus::entry_checked(app, e),
+                        menus::entry_enabled(app, e),
+                        &id,
+                        u,
+                    ) {
                         *chosen = Some((e.command.clone(), e.params_or_empty()));
                     }
                 }
@@ -90,7 +114,12 @@ pub fn menu_tree(app: &mut EffectcraftApp, ui: &mut Ui, width: f32, u: f32, node
                     hit = kit::list_row(app, ui, width - indent, 46.0 * u, None, &shown, None, None, true, &format!("mobile.menu.{key}.sub.{label}"), u);
                     let r = ui.min_rect();
                     let c = pos2(r.max.x - 22.0 * u, r.max.y - 23.0 * u);
-                    crate::icons::paint(ui.painter(), Rect::from_center_size(c, vec2(18.0 * u, 18.0 * u)), if open { Icon::ChevronDown } else { Icon::ChevronRight }, t.text_faint);
+                    crate::icons::paint(
+                        ui.painter(),
+                        Rect::from_center_size(c, vec2(18.0 * u, 18.0 * u)),
+                        if open { Icon::ChevronDown } else { Icon::ChevronRight },
+                        t.text_faint,
+                    );
                 });
                 if hit {
                     ui.data_mut(|d| d.insert_temp(sid, !open));
@@ -108,7 +137,8 @@ pub fn names() -> Vec<String> {
     effectcraft_engine::menus::menu_bar()
         .iter()
         .filter_map(|n| match n {
-            MenuNode::Submenu { label, .. } => Some(label.clone()),
+            // On a Mac the first menu carries the PC program's name.
+            MenuNode::Submenu { label, .. } if label != "EffectCraft" => Some(label.clone()),
             _ => None,
         })
         .collect()
@@ -204,36 +234,58 @@ const GROUPS: [(&str, &str); 8] = [
 /// parent picker, label color, settings and switches. Returns true when it should close.
 pub fn layer_sheet(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, layer: u64, u: f32) -> bool {
     let t = app.tokens;
-    let Some((name, icon, is_comp, switches, vis, solo, locked, parent_id, parent_name, label_idx, all_layers, blend_label, matte_label)) = app.session.active_comp().and_then(|c| {
-        c.layer(effectcraft_engine::project::LayerId(layer)).map(|l| {
-            use effectcraft_engine::project::LayerSource as S;
-            let icon = match &l.source {
-                S::Footage { .. } => Icon::Footage,
-                S::Comp { .. } => Icon::Comp,
-                S::Solid { .. } if l.switches.adjustment => Icon::Adjustment,
-                S::Solid { .. } => Icon::Solid,
-                S::Text => Icon::TextLayer,
-                S::Shape => Icon::ShapeLayer,
-                S::Camera => Icon::Camera,
-                S::Light { .. } => Icon::Light,
-                S::Model { .. } | S::Primitive { .. } => Icon::Cube,
-                S::Null => Icon::Null,
-            };
-            let sw = &l.switches;
-            let on = [l.is_3d(), sw.motion_blur, sw.adjustment, sw.shy, sw.effects, sw.quality == effectcraft_engine::project::Quality::Best, sw.frame_blend != effectcraft_engine::project::FrameBlend::Off, sw.collapse];
-            let parent_id = l.parent;
-            let parent_name = l.parent.and_then(|pid| c.layer(pid).map(|pl| pl.name.clone()));
-            let label_idx = l.label as u8;
-            let blend_label = l.blend_mode.label().to_string();
-            let matte_label = l.track_matte.map(|tm| tm.kind.label()).unwrap_or("None").to_string();
-            // Collect all other layers in the comp for the parent picker.
-            let all_layers: Vec<(u64, String)> = c.layers.iter()
-                .filter(|ol| ol.id.0 != layer)
-                .map(|ol| (ol.id.0, ol.name.clone()))
-                .collect();
-            (l.name.clone(), icon, matches!(l.source, S::Comp { .. }), on, sw.video, sw.solo, sw.locked, parent_id, parent_name, label_idx, all_layers, blend_label, matte_label)
+    let Some((name, icon, is_comp, switches, vis, solo, locked, parent_id, parent_name, label_idx, all_layers, blend_label, matte_label)) =
+        app.session.active_comp().and_then(|c| {
+            c.layer(effectcraft_engine::project::LayerId(layer)).map(|l| {
+                use effectcraft_engine::project::LayerSource as S;
+                let icon = match &l.source {
+                    S::Footage { .. } => Icon::Footage,
+                    S::Comp { .. } => Icon::Comp,
+                    S::Solid { .. } if l.switches.adjustment => Icon::Adjustment,
+                    S::Solid { .. } => Icon::Solid,
+                    S::Text => Icon::TextLayer,
+                    S::Shape => Icon::ShapeLayer,
+                    S::Camera => Icon::Camera,
+                    S::Light { .. } => Icon::Light,
+                    S::Model { .. } | S::Primitive { .. } => Icon::Cube,
+                    S::Null => Icon::Null,
+                };
+                let sw = &l.switches;
+                let on = [
+                    l.is_3d(),
+                    sw.motion_blur,
+                    sw.adjustment,
+                    sw.shy,
+                    sw.effects,
+                    sw.quality == effectcraft_engine::project::Quality::Best,
+                    sw.frame_blend != effectcraft_engine::project::FrameBlend::Off,
+                    sw.collapse,
+                ];
+                let parent_id = l.parent;
+                let parent_name = l.parent.and_then(|pid| c.layer(pid).map(|pl| pl.name.clone()));
+                let label_idx = l.label as u8;
+                let blend_label = l.blend_mode.label().to_string();
+                let matte_label = l.track_matte.map(|tm| tm.kind.label()).unwrap_or("None").to_string();
+                // Collect all other layers in the comp for the parent picker.
+                let all_layers: Vec<(u64, String)> = c.layers.iter().filter(|ol| ol.id.0 != layer).map(|ol| (ol.id.0, ol.name.clone())).collect();
+                (
+                    l.name.clone(),
+                    icon,
+                    matches!(l.source, S::Comp { .. }),
+                    on,
+                    sw.video,
+                    sw.solo,
+                    sw.locked,
+                    parent_id,
+                    parent_name,
+                    label_idx,
+                    all_layers,
+                    blend_label,
+                    matte_label,
+                )
+            })
         })
-    }) else {
+    else {
         return true;
     };
 
@@ -281,7 +333,15 @@ pub fn layer_sheet(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, 
             p.text(pos2(b.max.x + 4.0 * u, head.center().y), Align2::LEFT_CENTER, title, Tokens::semibold(16.0), t.text);
         } else {
             crate::icons::paint(&p, Rect::from_center_size(pos2(head.min.x + 18.0 * u, head.center().y), vec2(22.0 * u, 22.0 * u)), icon, t.icon_active);
-            crate::widgets::text_fit(&p, pos2(head.min.x + 40.0 * u, head.center().y), Align2::LEFT_CENTER, &title, Tokens::semibold(16.0), w - 100.0 * u, t.text);
+            crate::widgets::text_fit(
+                &p,
+                pos2(head.min.x + 40.0 * u, head.center().y),
+                Align2::LEFT_CENTER,
+                &title,
+                Tokens::semibold(16.0),
+                w - 100.0 * u,
+                t.text,
+            );
         }
         let x = Rect::from_min_size(pos2(head.max.x - 44.0 * u, head.min.y), vec2(44.0 * u, head.height()));
         if kit::icon_tap(app, ui, x, Icon::Close, "Close", false, true, "mobile.layer.close", u) {
@@ -308,19 +368,28 @@ pub fn layer_sheet(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, 
                 let wq = w - 12.0 * u;
                 let cw = (wq - gap * (cols as f32 - 1.0)) / cols as f32;
                 let (row, _) = ui.allocate_exact_size(vec2(w, 46.0 * u + gap), Sense::hover());
-                let toggles: [(&str, &str, Icon, bool); 3] = [
-                    ("eye", "Visible", Icon::Eye, vis),
-                    ("solo", "Solo", Icon::Solo, solo),
-                    ("lock", "Lock", Icon::Lock, locked),
-                ];
+                let toggles: [(&str, &str, Icon, bool); 3] =
+                    [("eye", "Visible", Icon::Eye, vis), ("solo", "Solo", Icon::Solo, solo), ("lock", "Lock", Icon::Lock, locked)];
                 for (i, (key, label, ic, on)) in toggles.iter().enumerate() {
                     let r = Rect::from_min_size(pos2(row.min.x + (cw + gap) * i as f32, row.min.y), vec2(cw, 46.0 * u));
                     let resp = kit::tap(app, ui, r, &format!("mobile.layer.quick.{key}"), label);
-                    let fill = if *on { t.accent } else if resp.is_pointer_button_down_on() { t.pressed } else { t.hover };
+                    let fill = if *on {
+                        t.accent
+                    } else if resp.is_pointer_button_down_on() {
+                        t.pressed
+                    } else {
+                        t.hover
+                    };
                     ui.painter().rect_filled(r, r.height() / 2.0, fill);
                     let icon_r = Rect::from_center_size(pos2(r.center().x - 28.0 * u, r.center().y), vec2(20.0 * u, 20.0 * u));
-                    crate::icons::paint(ui.painter(), icon_r, *ic, if *on { Color32::WHITE } else { t.text });
-                    ui.painter().text(pos2(r.center().x + 4.0 * u, r.center().y), Align2::LEFT_CENTER, label, Tokens::medium(13.0), if *on { Color32::WHITE } else { t.text });
+                    crate::icons::paint(ui.painter(), icon_r, *ic, if *on { kit::ON_ACCENT } else { t.text });
+                    ui.painter().text(
+                        pos2(r.center().x + 4.0 * u, r.center().y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        Tokens::medium(13.0),
+                        if *on { kit::ON_ACCENT } else { t.text },
+                    );
                     if resp.clicked() {
                         cmd = Some(("layer.setSwitch", json!({"layers": [layer], "switch": key})));
                     }
@@ -330,7 +399,19 @@ pub fn layer_sheet(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, 
             // ─── Blending Mode ─────────────────────────────────────────────
             kit::heading(app, ui, w, "Blending Mode", u);
             {
-                if kit::list_row(app, ui, w, 46.0 * u, Some(Icon::Channel), &format!("Mode: {blend_label}"), Some(if blend_open { "▾" } else { "›" }), None, true, "mobile.layer.blend.toggle", u) {
+                if kit::list_row(
+                    app,
+                    ui,
+                    w,
+                    46.0 * u,
+                    Some(Icon::Channel),
+                    &format!("Mode: {blend_label}"),
+                    Some(if blend_open { "▾" } else { "›" }),
+                    None,
+                    true,
+                    "mobile.layer.blend.toggle",
+                    u,
+                ) {
                     ctx.data_mut(|d| d.insert_temp(blend_sub_id, !blend_open));
                 }
                 if blend_open {
@@ -340,23 +421,57 @@ pub fn layer_sheet(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, 
                         ("Lighten", &["Add", "Lighten", "Screen", "Color Dodge", "Classic Color Dodge", "Linear Dodge", "Lighter Color"]),
                         ("Contrast", &["Overlay", "Soft Light", "Hard Light", "Linear Light", "Vivid Light", "Pin Light", "Hard Mix"]),
                         ("Inversion", &["Difference", "Classic Difference", "Exclusion", "Subtract", "Divide"]),
-                        ("Color & Matte", &["Hue", "Saturation", "Color", "Luminosity", "Stencil Alpha", "Stencil Luma", "Silhouette Alpha", "Silhouette Luma", "Alpha Add", "Luminescent Premul"]),
+                        (
+                            "Color & Matte",
+                            &[
+                                "Hue",
+                                "Saturation",
+                                "Color",
+                                "Luminosity",
+                                "Stencil Alpha",
+                                "Stencil Luma",
+                                "Silhouette Alpha",
+                                "Silhouette Luma",
+                                "Alpha Add",
+                                "Luminescent Premul",
+                            ],
+                        ),
                     ];
                     let bcols = 2usize;
                     let bcw = (w - gap) / bcols as f32;
                     for (cat_name, modes) in BLEND_CATEGORIES {
                         ui.add_space(4.0 * u);
                         let (hdr_rect, _) = ui.allocate_exact_size(vec2(w, 20.0 * u), Sense::hover());
-                        ui.painter().text(pos2(hdr_rect.min.x + 6.0 * u, hdr_rect.center().y), Align2::LEFT_CENTER, cat_name, Tokens::semibold(11.5), t.text_faint);
+                        ui.painter().text(
+                            pos2(hdr_rect.min.x + 6.0 * u, hdr_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            cat_name,
+                            Tokens::semibold(11.5),
+                            t.text_faint,
+                        );
                         for chunk in modes.chunks(bcols) {
                             let (row, _) = ui.allocate_exact_size(vec2(w, 40.0 * u + gap), Sense::hover());
                             for (i, mode_name) in chunk.iter().enumerate() {
                                 let r = Rect::from_min_size(pos2(row.min.x + (bcw + gap) * i as f32, row.min.y), vec2(bcw, 40.0 * u));
                                 let is_cur = *mode_name == blend_label;
                                 let resp = kit::tap(app, ui, r, &format!("mobile.layer.blend.{mode_name}"), mode_name);
-                                let fill = if is_cur { t.accent } else if resp.is_pointer_button_down_on() { t.pressed } else { t.hover };
+                                let fill = if is_cur {
+                                    t.accent
+                                } else if resp.is_pointer_button_down_on() {
+                                    t.pressed
+                                } else {
+                                    t.hover
+                                };
                                 ui.painter().rect_filled(r, 8.0 * u, fill);
-                                crate::widgets::text_fit(ui.painter(), r.center(), Align2::CENTER_CENTER, mode_name, Tokens::medium(12.0), bcw - 8.0 * u, if is_cur { Color32::WHITE } else { t.text });
+                                crate::widgets::text_fit(
+                                    ui.painter(),
+                                    r.center(),
+                                    Align2::CENTER_CENTER,
+                                    mode_name,
+                                    Tokens::medium(12.0),
+                                    bcw - 8.0 * u,
+                                    if is_cur { kit::ON_ACCENT } else { t.text },
+                                );
                                 if resp.clicked() {
                                     cmd = Some(("layer.setBlendMode", json!({"layers": [layer], "mode": mode_name})));
                                     ctx.data_mut(|d| d.insert_temp(blend_sub_id, false));
@@ -370,7 +485,19 @@ pub fn layer_sheet(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, 
             // ─── Track Matte ───────────────────────────────────────────────
             kit::heading(app, ui, w, "Track Matte", u);
             {
-                if kit::list_row(app, ui, w, 46.0 * u, Some(Icon::MaskVis), &format!("Matte: {matte_label}"), Some(if matte_open { "▾" } else { "›" }), None, true, "mobile.layer.matte.toggle", u) {
+                if kit::list_row(
+                    app,
+                    ui,
+                    w,
+                    46.0 * u,
+                    Some(Icon::MaskVis),
+                    &format!("Matte: {matte_label}"),
+                    Some(if matte_open { "▾" } else { "›" }),
+                    None,
+                    true,
+                    "mobile.layer.matte.toggle",
+                    u,
+                ) {
                     ctx.data_mut(|d| d.insert_temp(matte_sub_id, !matte_open));
                 }
                 if matte_open {
@@ -400,7 +527,19 @@ pub fn layer_sheet(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, 
                     Some(n) => format!("Parent: {n}"),
                     None => "No Parent (set one)".to_string(),
                 };
-                if kit::list_row(app, ui, w, 46.0 * u, Some(Icon::Link), &parent_label, Some(if parent_open { "▾" } else { "›" }), None, true, "mobile.layer.parent.toggle", u) {
+                if kit::list_row(
+                    app,
+                    ui,
+                    w,
+                    46.0 * u,
+                    Some(Icon::Link),
+                    &parent_label,
+                    Some(if parent_open { "▾" } else { "›" }),
+                    None,
+                    true,
+                    "mobile.layer.parent.toggle",
+                    u,
+                ) {
                     ctx.data_mut(|d| d.insert_temp(parent_sub_id, !parent_open));
                 }
                 if parent_open {
@@ -424,7 +563,19 @@ pub fn layer_sheet(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, 
             // ─── Layer Styles ──────────────────────────────────────────────
             kit::heading(app, ui, w, "Layer Styles", u);
             {
-                if kit::list_row(app, ui, w, 46.0 * u, Some(Icon::Fx), "Layer Styles (Drop Shadow, Glow...)", Some(if styles_open { "▾" } else { "›" }), None, true, "mobile.layer.styles.toggle", u) {
+                if kit::list_row(
+                    app,
+                    ui,
+                    w,
+                    46.0 * u,
+                    Some(Icon::Fx),
+                    "Layer Styles (Drop Shadow, Glow...)",
+                    Some(if styles_open { "▾" } else { "›" }),
+                    None,
+                    true,
+                    "mobile.layer.styles.toggle",
+                    u,
+                ) {
                     ctx.data_mut(|d| d.insert_temp(styles_sub_id, !styles_open));
                 }
                 if styles_open {
@@ -455,11 +606,8 @@ pub fn layer_sheet(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, 
                     }
                     let (ctrl_row, _) = ui.allocate_exact_size(vec2(w, 40.0 * u + gap), Sense::hover());
                     let cw3 = (w - gap * 2.0) / 3.0;
-                    let ctrls: [(&'static str, &'static str); 3] = [
-                        ("layer.style.showAll", "Show All"),
-                        ("layer.style.removeAll", "Remove All"),
-                        ("layer.style.convertToEditable", "Editable"),
-                    ];
+                    let ctrls: [(&'static str, &'static str); 3] =
+                        [("layer.style.showAll", "Show All"), ("layer.style.removeAll", "Remove All"), ("layer.style.convertToEditable", "Editable")];
                     for (i, (ccmd, clbl)) in ctrls.iter().enumerate() {
                         let r = Rect::from_min_size(pos2(ctrl_row.min.x + (cw3 + gap) * i as f32, ctrl_row.min.y), vec2(cw3, 40.0 * u));
                         let resp = kit::tap(app, ui, r, &format!("mobile.layer.style.ctrl.{clbl}"), clbl);
@@ -475,18 +623,27 @@ pub fn layer_sheet(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, 
             // ─── Keyframe Animation & Easing ───────────────────────────────
             kit::heading(app, ui, w, "Keyframe Animation & Easing", u);
             {
-                if kit::list_row(app, ui, w, 46.0 * u, Some(Icon::Keyframe), "Easing & Keyframe Jump", Some(if keys_open { "▾" } else { "›" }), None, true, "mobile.layer.keys.toggle", u) {
+                if kit::list_row(
+                    app,
+                    ui,
+                    w,
+                    46.0 * u,
+                    Some(Icon::Keyframe),
+                    "Easing & Keyframe Jump",
+                    Some(if keys_open { "▾" } else { "›" }),
+                    None,
+                    true,
+                    "mobile.layer.keys.toggle",
+                    u,
+                ) {
                     ctx.data_mut(|d| d.insert_temp(keys_sub_id, !keys_open));
                 }
                 if keys_open {
                     let kcw = (w - gap * 2.0) / 3.0;
                     // Row 1: Keyframe navigation
                     let (nav_row, _) = ui.allocate_exact_size(vec2(w, 42.0 * u + gap), Sense::hover());
-                    let navs: [(&'static str, &'static str); 3] = [
-                        ("time.previousKey", "◀ Prev Key (J)"),
-                        ("prop.toggleKey", "◆ Toggle Key"),
-                        ("time.nextKey", "Next Key (K) ▶"),
-                    ];
+                    let navs: [(&'static str, &'static str); 3] =
+                        [("time.previousKey", "◀ Prev Key (J)"), ("prop.toggleKey", "◆ Toggle Key"), ("time.nextKey", "Next Key (K) ▶")];
                     for (i, (kcmd, klbl)) in navs.iter().enumerate() {
                         let r = Rect::from_min_size(pos2(nav_row.min.x + (kcw + gap) * i as f32, nav_row.min.y), vec2(kcw, 42.0 * u));
                         let resp = kit::tap(app, ui, r, &format!("mobile.layer.keys.{kcmd}"), klbl);
@@ -498,11 +655,8 @@ pub fn layer_sheet(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, 
                     }
                     // Row 2: Easing
                     let (ease_row, _) = ui.allocate_exact_size(vec2(w, 42.0 * u + gap), Sense::hover());
-                    let eases: [(&'static str, &'static str); 3] = [
-                        ("keys.easyEase", "Easy Ease (F9)"),
-                        ("keys.easyEaseIn", "Ease In (⇧F9)"),
-                        ("keys.easyEaseOut", "Ease Out (⌘⇧F9)"),
-                    ];
+                    let eases: [(&'static str, &'static str); 3] =
+                        [("keys.easyEase", "Easy Ease (F9)"), ("keys.easyEaseIn", "Ease In (⇧F9)"), ("keys.easyEaseOut", "Ease Out (⌘⇧F9)")];
                     for (i, (kcmd, klbl)) in eases.iter().enumerate() {
                         let r = Rect::from_min_size(pos2(ease_row.min.x + (kcw + gap) * i as f32, ease_row.min.y), vec2(kcw, 42.0 * u));
                         let resp = kit::tap(app, ui, r, &format!("mobile.layer.keys.{kcmd}"), klbl);
@@ -514,11 +668,8 @@ pub fn layer_sheet(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, 
                     }
                     // Row 3: Hold / Linear / Graph Editor
                     let (more_row, _) = ui.allocate_exact_size(vec2(w, 42.0 * u + gap), Sense::hover());
-                    let mores: [(&'static str, &'static str); 3] = [
-                        ("keys.toggleHold", "Toggle Hold"),
-                        ("keys.linear", "Linear"),
-                        ("timeline.graphEditor", "📈 Graph Editor"),
-                    ];
+                    let mores: [(&'static str, &'static str); 3] =
+                        [("keys.toggleHold", "Toggle Hold"), ("keys.linear", "Linear"), ("timeline.graphEditor", "📈 Graph Editor")];
                     for (i, (kcmd, klbl)) in mores.iter().enumerate() {
                         let r = Rect::from_min_size(pos2(more_row.min.x + (kcw + gap) * i as f32, more_row.min.y), vec2(kcw, 42.0 * u));
                         let resp = kit::tap(app, ui, r, &format!("mobile.layer.keys.{kcmd}"), klbl);
@@ -538,7 +689,19 @@ pub fn layer_sheet(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, 
             // ─── Timing & Playhead ─────────────────────────────────────────
             kit::heading(app, ui, w, "Timing & Playhead", u);
             {
-                if kit::list_row(app, ui, w, 46.0 * u, Some(Icon::Stopwatch), "In/Out & Work Area", Some(if timing_open { "▾" } else { "›" }), None, true, "mobile.layer.timing.toggle", u) {
+                if kit::list_row(
+                    app,
+                    ui,
+                    w,
+                    46.0 * u,
+                    Some(Icon::Stopwatch),
+                    "In/Out & Work Area",
+                    Some(if timing_open { "▾" } else { "›" }),
+                    None,
+                    true,
+                    "mobile.layer.timing.toggle",
+                    u,
+                ) {
                     ctx.data_mut(|d| d.insert_temp(timing_sub_id, !timing_open));
                 }
                 if timing_open {
@@ -571,7 +734,19 @@ pub fn layer_sheet(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, 
             kit::heading(app, ui, w, "Label Color", u);
             {
                 let cur_label_name = LABEL_COLORS.iter().find(|(i, _, _)| *i == label_idx).map(|(_, n, _)| *n).unwrap_or("None");
-                if kit::list_row(app, ui, w, 46.0 * u, None, &format!("Label: {cur_label_name}"), Some(if label_open { "▾" } else { "›" }), None, true, "mobile.layer.label.toggle", u) {
+                if kit::list_row(
+                    app,
+                    ui,
+                    w,
+                    46.0 * u,
+                    None,
+                    &format!("Label: {cur_label_name}"),
+                    Some(if label_open { "▾" } else { "›" }),
+                    None,
+                    true,
+                    "mobile.layer.label.toggle",
+                    u,
+                ) {
                     ctx.data_mut(|d| d.insert_temp(label_sub_id, !label_open));
                 }
                 if label_open {
@@ -611,8 +786,21 @@ pub fn layer_sheet(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, 
                     let r = Rect::from_min_size(pos2(row.min.x + (cw + gap) * i as f32, row.min.y), vec2(cw, ch));
                     let resp = kit::tap(app, ui, r, &format!("mobile.layer.new.{label}"), label);
                     ui.painter().rect_filled(r, 14.0 * u, if resp.is_pointer_button_down_on() { t.pressed } else { t.hover });
-                    crate::icons::paint(ui.painter(), Rect::from_center_size(pos2(r.center().x, r.min.y + ch * 0.36), vec2(24.0 * u, 24.0 * u)), *ic, t.icon_active);
-                    crate::widgets::text_fit(ui.painter(), pos2(r.center().x, r.max.y - 13.0 * u), Align2::CENTER_CENTER, label, Tokens::medium(11.5), cw - 8.0 * u, t.text);
+                    crate::icons::paint(
+                        ui.painter(),
+                        Rect::from_center_size(pos2(r.center().x, r.min.y + ch * 0.36), vec2(24.0 * u, 24.0 * u)),
+                        *ic,
+                        t.icon_active,
+                    );
+                    crate::widgets::text_fit(
+                        ui.painter(),
+                        pos2(r.center().x, r.max.y - 13.0 * u),
+                        Align2::CENTER_CENTER,
+                        label,
+                        Tokens::medium(11.5),
+                        cw - 8.0 * u,
+                        t.text,
+                    );
                     if resp.clicked() {
                         cmd = Some((id, json!({})));
                     }
@@ -625,8 +813,12 @@ pub fn layer_sheet(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, 
             if kit::list_row(app, ui, w, 46.0 * u, Some(Icon::Pen), "Rename", None, None, true, "mobile.layer.op.rename", u) {
                 cmd = Some(("layer.rename", json!({"layer": layer, "name": name})));
             }
-            let ops: [(&'static str, Icon, &str); 4] =
-                [("layer.precompose", Icon::Comp, "Pre-compose"), ("edit.duplicate", Icon::Duplicate, "Duplicate"), ("edit.clear", Icon::Trash, "Delete"), ("edit.splitLayer", Icon::Scissors, "Split Layer")];
+            let ops: [(&'static str, Icon, &str); 4] = [
+                ("layer.precompose", Icon::Comp, "Pre-compose"),
+                ("edit.duplicate", Icon::Duplicate, "Duplicate"),
+                ("edit.clear", Icon::Trash, "Delete"),
+                ("edit.splitLayer", Icon::Scissors, "Split Layer"),
+            ];
             for (id, ic, label) in ops {
                 if kit::list_row(app, ui, w, 46.0 * u, Some(ic), label, None, None, true, &format!("mobile.layer.op.{id}"), u) {
                     cmd = Some((id, json!({})));
@@ -672,9 +864,15 @@ pub fn layer_sheet(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, 
                     let on = switches[ci * cols + i];
                     let r = Rect::from_min_size(pos2(row.min.x + (cw + gap) * i as f32, row.min.y), vec2(cw, 46.0 * u));
                     let resp = kit::tap(app, ui, r, &format!("mobile.layer.switch.{key}"), label);
-                    let fill = if on { t.accent } else if resp.is_pointer_button_down_on() { t.pressed } else { t.hover };
+                    let fill = if on {
+                        t.accent
+                    } else if resp.is_pointer_button_down_on() {
+                        t.pressed
+                    } else {
+                        t.hover
+                    };
                     ui.painter().rect_filled(r, r.height() / 2.0, fill);
-                    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, Tokens::medium(13.0), if on { Color32::WHITE } else { t.text });
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, Tokens::medium(13.0), if on { kit::ON_ACCENT } else { t.text });
                     if resp.clicked() {
                         cmd = Some(("layer.setSwitch", json!({"layers": [layer], "switch": key})));
                     }

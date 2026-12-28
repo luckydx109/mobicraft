@@ -28,7 +28,9 @@ fn shape_layers(app: &mut EffectcraftApp) -> Vec<u64> {
     let layers: Vec<u64> = app
         .session
         .active_comp()
-        .map(|c| app.session.state.selected_layers.iter().filter(|id| c.layer(**id).is_some_and(|l| matches!(l.source, LayerSource::Shape))).map(|id| id.0).collect())
+        .map(|c| {
+            app.session.state.selected_layers.iter().filter(|id| c.layer(**id).is_some_and(|l| matches!(l.source, LayerSource::Shape))).map(|id| id.0).collect()
+        })
         .unwrap_or_default();
     let layer_paint = layers.first().and_then(|id| app.session.active_comp()?.layer(LayerId(*id))).map(|l| {
         let lt = l.layer_time(app.session.time());
@@ -89,7 +91,9 @@ fn paint_swatch(p: &egui::Painter, r: Rect, paint: &ToolPaint, t: &Tokens, u: f3
         }
         PaintKind::Linear => {
             let mut m = egui::Mesh::default();
-            for (q, c) in [(r.left_top(), Color32::WHITE), (r.right_top(), Color32::BLACK), (r.right_bottom(), Color32::BLACK), (r.left_bottom(), Color32::WHITE)] {
+            for (q, c) in
+                [(r.left_top(), Color32::WHITE), (r.right_top(), Color32::BLACK), (r.right_bottom(), Color32::BLACK), (r.left_bottom(), Color32::WHITE)]
+            {
                 m.colored_vertex(q, c);
             }
             m.add_triangle(0, 1, 2);
@@ -151,7 +155,11 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, u: f32) {
         let p = ui.painter().clone();
 
         let r = row(ui, 44.0);
-        let note = if layers.is_empty() { "New shapes get this fill and stroke.".to_string() } else { format!("New shapes and the {} selected shape layer(s).", layers.len()) };
+        let note = if layers.is_empty() {
+            "New shapes get this fill and stroke.".to_string()
+        } else {
+            format!("New shapes and the {} selected shape layer(s).", layers.len())
+        };
         p.text(pos2(r.min.x + 14.0 * u, r.center().y), Align2::LEFT_CENTER, note, Tokens::ui(12.0), t.text_dim);
         app.auto.add("mobile.style.note", r, "Fill & Stroke");
 
@@ -173,7 +181,16 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, u: f32) {
                     PaintKind::Linear => "Linear",
                     PaintKind::Radial => "Radial",
                 };
-                if kit::button(app, ui, b, label, if k == tp.kind { Btn::Primary } else { Btn::Secondary }, true, &format!("mobile.style.{key}.kind.{}", k.id()), u) {
+                if kit::button(
+                    app,
+                    ui,
+                    b,
+                    label,
+                    if k == tp.kind { Btn::Primary } else { Btn::Secondary },
+                    true,
+                    &format!("mobile.style.{key}.kind.{}", k.id()),
+                    u,
+                ) {
                     paint_kind(app, &layers, key, k);
                 }
             }
@@ -241,7 +258,16 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, u: f32) {
         let cw = (r.width() - 24.0 * u - 8.0 * u * (sizes.len() as f32 - 1.0)) / sizes.len() as f32;
         for (i, v) in sizes.into_iter().enumerate() {
             let b = Rect::from_min_size(pos2(r.min.x + 12.0 * u + i as f32 * (cw + 8.0 * u), r.min.y + 4.0 * u), vec2(cw, r.height() - 8.0 * u));
-            if kit::button(app, ui, b, &format!("{v:.0}"), if (width - v).abs() < 0.01 { Btn::Primary } else { Btn::Secondary }, true, &format!("mobile.style.strokeWidth.{v:.0}"), u) {
+            if kit::button(
+                app,
+                ui,
+                b,
+                &format!("{v:.0}"),
+                if (width - v).abs() < 0.01 { Btn::Primary } else { Btn::Secondary },
+                true,
+                &format!("mobile.style.strokeWidth.{v:.0}"),
+                u,
+            ) {
                 tool_options(app, json!({"strokeWidth": v}));
                 apply(app, &layers, "strokeWidth", json!(v));
             }
@@ -254,7 +280,16 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, u: f32) {
             let cw = (r.width() - 24.0 * u - 8.0 * u) / 2.0;
             for (i, (label, mask)) in [("Tool Creates Shape", false), ("Tool Creates Mask", true)].into_iter().enumerate() {
                 let b = Rect::from_min_size(pos2(r.min.x + 12.0 * u + i as f32 * (cw + 8.0 * u), r.min.y + 4.0 * u), vec2(cw, r.height() - 8.0 * u));
-                if kit::button(app, ui, b, label, if masks == mask { Btn::Primary } else { Btn::Secondary }, true, &format!("mobile.style.creates.{}", if mask { "mask" } else { "shape" }), u) {
+                if kit::button(
+                    app,
+                    ui,
+                    b,
+                    label,
+                    if masks == mask { Btn::Primary } else { Btn::Secondary },
+                    true,
+                    &format!("mobile.style.creates.{}", if mask { "mask" } else { "shape" }),
+                    u,
+                ) {
                     tool_options(app, json!({"createsMask": mask}));
                 }
             }
@@ -263,7 +298,16 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, u: f32) {
         let r = row(ui, 56.0);
         let on = app.session.state.snapping;
         let b = Rect::from_min_size(pos2(r.min.x + 12.0 * u, r.min.y + 4.0 * u), vec2(r.width() - 24.0 * u, r.height() - 8.0 * u));
-        if kit::button(app, ui, b, if on { "Snapping: On" } else { "Snapping: Off" }, if on { Btn::Primary } else { Btn::Secondary }, true, "mobile.style.snapping", u) {
+        if kit::button(
+            app,
+            ui,
+            b,
+            if on { "Snapping: On" } else { "Snapping: Off" },
+            if on { Btn::Primary } else { Btn::Secondary },
+            true,
+            "mobile.style.snapping",
+            u,
+        ) {
             let _ = app.session.execute("view.snapping", json!({}));
         }
         row(ui, 24.0);
@@ -281,7 +325,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, u: f32) {
             c.set_clip_rect(inner);
             egui::ScrollArea::vertical().id_salt("m-style-blend-scroll").auto_shrink([false, false]).show(&mut c, |ui| {
                 for (i, m) in BlendMode::ALL.iter().enumerate() {
-                    if kit::list_row(app, ui, inner.width(), 44.0 * u, None, m.label(), None, Some(*m == tp.blend), true, &format!("mobile.style.blend.{i}"), u) {
+                    if kit::list_row(app, ui, inner.width(), 44.0 * u, None, m.label(), None, Some(*m == tp.blend), true, &format!("mobile.style.blend.{i}"), u)
+                    {
                         pick = Some(*m);
                     }
                 }

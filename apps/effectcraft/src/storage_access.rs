@@ -28,11 +28,29 @@ pub fn media_access(ask: bool) -> bool {
     }
 }
 
+/// The running `MainActivity` (a JNI global reference that `android_main` owns), 0 before it.
+static ACTIVITY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Tell this module which activity the app runs in; `None` when `android_main` returns.
+/// (`ndk_context`'s context is the `Application`, which has no window and none of our methods.)
+pub fn set_activity(activity: Option<*mut std::ffi::c_void>) {
+    ACTIVITY.store(activity.map_or(0, |p| p as usize), std::sync::atomic::Ordering::Release);
+}
+
+fn activity() -> Result<JObject<'static>, String> {
+    let p = ACTIVITY.load(std::sync::atomic::Ordering::Acquire);
+    if p == 0 {
+        return Err("no activity".into());
+    }
+    // SAFETY: a global reference that stays valid until `android_main` returns, which clears it.
+    Ok(unsafe { JObject::from_raw(p as jni::sys::jobject) })
+}
+
 fn run(ask: bool) -> Result<bool, String> {
     let cx = ndk_context::android_context();
     let vm = unsafe { JavaVM::from_raw(cx.vm().cast()) }.map_err(|e| e.to_string())?;
     let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
-    let activity = unsafe { JObject::from_raw(cx.context().cast()) };
+    let activity = activity()?;
 
     let mut granted = false;
     for p in MEDIA {
@@ -81,7 +99,7 @@ fn insets() -> Result<Option<[f32; 4]>, String> {
     let cx = ndk_context::android_context();
     let vm = unsafe { JavaVM::from_raw(cx.vm().cast()) }.map_err(|e| e.to_string())?;
     let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
-    let activity = unsafe { JObject::from_raw(cx.context().cast()) };
+    let activity = activity()?;
     // The render thread stays attached for the whole run, so every local reference made here is
     // released with the frame, not at the end of the thread.
     let out = env.with_local_frame(16, |env| -> jni::errors::Result<Option<[f32; 4]>> {
@@ -92,7 +110,8 @@ fn insets() -> Result<Option<[f32; 4]>, String> {
             return Ok(None);
         }
         let mut v = [0i32; 4];
-        for (slot, name) in v.iter_mut().zip(["getSystemWindowInsetLeft", "getSystemWindowInsetTop", "getSystemWindowInsetRight", "getSystemWindowInsetBottom"]) {
+        for (slot, name) in v.iter_mut().zip(["getSystemWindowInsetLeft", "getSystemWindowInsetTop", "getSystemWindowInsetRight", "getSystemWindowInsetBottom"])
+        {
             *slot = env.call_method(&wi, name, "()I", &[])?.i()?;
         }
         // A notch / camera hole: the cutout's safe insets (API 28+; absent on older systems).
@@ -159,13 +178,67 @@ fn open_picker(kind: &str) -> Result<(), String> {
     let cx = ndk_context::android_context();
     let vm = unsafe { JavaVM::from_raw(cx.vm().cast()) }.map_err(|e| e.to_string())?;
     let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
-    let activity = unsafe { JObject::from_raw(cx.context().cast()) };
+    let activity = activity()?;
     let arg = env.new_string(kind).map_err(|e| e.to_string())?;
     let r = env.call_method(&activity, "pickMedia", "(Ljava/lang/String;)V", &[JValue::Object(&arg)]);
     if r.is_err() {
         let _ = env.exception_clear();
     }
     r.map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Call `name(String, String)` on the activity.
+fn call_two(name: &str, a: &str, b: &str) -> Result<(), String> {
+    let cx = ndk_context::android_context();
+    let vm = unsafe { JavaVM::from_raw(cx.vm().cast()) }.map_err(|e| e.to_string())?;
+    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    let activity = activity()?;
+    let r = env.with_local_frame(8, |env| -> jni::errors::Result<()> {
+        let (a, b) = (env.new_string(a)?, env.new_string(b)?);
+        env.call_method(&activity, name, "(Ljava/lang/String;Ljava/lang/String;)V", &[JValue::Object(&a), JValue::Object(&b)]).map(|_| ())
+    });
+    if r.is_err() {
+        let _ = env.exception_clear();
+    }
+    r.map_err(|e| e.to_string())
+}
+
+fn text_file() -> Option<std::path::PathBuf> {
+    DATA_DIR.lock().ok()?.as_ref().map(|d| d.join("imports").join("text.txt"))
+}
+
+/// Show the system's text dialog. A native activity gets no text from an on-screen keyboard, so
+/// typing goes through a dialog of the system's own. `false` when it could not be opened.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn edit_text(title: &str, text: &str) -> bool {
+    if let Some(f) = text_file() {
+        let _ = std::fs::remove_file(f);
+    }
+    match call_two("editText", title, text) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("text dialog: {e}");
+            false
+        }
+    }
+}
+
+/// `None` while the user is still typing; then, once, the text (`Some(None)`: cancelled).
+/// `MainActivity.java` writes `1` and the text, or `0`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn take_text() -> Option<Option<String>> {
+    let file = text_file()?;
+    let text = std::fs::read_to_string(&file).ok()?;
+    let _ = std::fs::remove_file(&file);
+    Some(text.strip_prefix('1').map(str::to_string))
+}
+
+/// Copy a finished export into the phone's gallery. The activity says how it went.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn save_to_gallery(path: &str) {
+    if let Err(e) = call_two("saveToGallery", path, "") {
+        log::warn!("gallery: {e}");
+    }
 }
 
 /// `None` while the user is still picking (or no picker is open); then, once, the files picked
@@ -198,7 +271,7 @@ pub fn save_target(data_dir: &std::path::Path, default: &str) -> std::path::Path
     data_dir.join("Saved").join(name)
 }
 
-fn data_dir() -> Option<std::path::PathBuf> {
+pub fn data_dir() -> Option<std::path::PathBuf> {
     DATA_DIR.lock().ok()?.clone()
 }
 

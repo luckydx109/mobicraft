@@ -8,6 +8,9 @@ use crate::icons::Icon;
 use crate::theme::Tokens;
 use crate::{EffectcraftApp, widgets};
 
+/// Text and icons on the accent colour.
+pub const ON_ACCENT: Color32 = Color32::from_rgb(0x2a, 0x12, 0x08);
+
 /// Points per dp: the UI scale and the screen density folded into one number.
 pub fn dp(ctx: &egui::Context) -> f32 {
     let ppp = ctx.pixels_per_point().max(0.1);
@@ -34,7 +37,7 @@ pub fn icon_tap(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, icon: Icon, l
     let col = if !enabled {
         t.text_faint
     } else if on {
-        Color32::WHITE
+        ON_ACCENT
     } else {
         t.icon_active
     };
@@ -59,7 +62,7 @@ pub fn button(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, label: &str, ki
     let down = enabled && resp.is_pointer_button_down_on();
     let (fill, fg) = match (kind, enabled) {
         (_, false) => (t.field_bg, t.text_faint),
-        (Btn::Primary, _) => (if down { t.accent_hover } else { t.accent }, Color32::WHITE),
+        (Btn::Primary, _) => (if down { t.accent_hover } else { t.accent }, ON_ACCENT),
         (Btn::Secondary, _) => (if down { t.pressed } else { t.hover }, t.text),
         (Btn::Ghost, _) => (if down { t.pressed } else { Color32::TRANSPARENT }, t.accent),
         (Btn::Danger, _) => (if down { Color32::from_rgb(0xb0, 0x3a, 0x3a) } else { Color32::from_rgb(0xc9, 0x45, 0x45) }, Color32::WHITE),
@@ -106,7 +109,8 @@ pub struct StripOut {
     pub rects: Vec<Rect>,
 }
 
-fn fade(p: &egui::Painter, r: Rect, to_right: bool, c: Color32) {
+/// The edge of a strip that can scroll further.
+pub fn fade(p: &egui::Painter, r: Rect, to_right: bool, c: Color32) {
     let (a, b) = if to_right { (Color32::TRANSPARENT, c) } else { (c, Color32::TRANSPARENT) };
     let mut m = Mesh::default();
     m.colored_vertex(r.left_top(), a);
@@ -146,17 +150,33 @@ pub fn strip(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, salt: &str, item
                         } else if down {
                             p.rect_filled(inner, 10.0 * u, t.pressed);
                         }
-                        let col = if !it.enabled { t.text_faint } else if it.on { Color32::WHITE } else { t.icon_active };
+                        let col = if !it.enabled {
+                            t.text_faint
+                        } else if it.on {
+                            ON_ACCENT
+                        } else {
+                            t.icon_active
+                        };
                         crate::icons::paint(p, Rect::from_center_size(r.center(), vec2(22.0 * u, 22.0 * u)), icon, col);
                     } else {
                         if down {
                             p.rect_filled(inner, 10.0 * u, t.pressed);
                         }
                         let font = if it.on { Tokens::semibold(13.5) } else { Tokens::medium(13.5) };
-                        let col = if !it.enabled { t.text_faint } else if it.on { t.text } else { t.text_dim };
+                        let col = if !it.enabled {
+                            t.text_faint
+                        } else if it.on {
+                            t.text
+                        } else {
+                            t.text_dim
+                        };
                         p.text(r.center() - vec2(0.0, 1.0 * u), Align2::CENTER_CENTER, &it.text, font, col);
                         if it.on {
-                            p.rect_filled(Rect::from_min_max(pos2(r.min.x + 8.0 * u, r.max.y - 3.0 * u), pos2(r.max.x - 8.0 * u, r.max.y)), CornerRadius::same(2), t.accent);
+                            p.rect_filled(
+                                Rect::from_min_max(pos2(r.min.x + 8.0 * u, r.max.y - 3.0 * u), pos2(r.max.x - 8.0 * u, r.max.y)),
+                                CornerRadius::same(2),
+                                t.accent,
+                            );
                         }
                     }
                     if resp.clicked() && it.enabled {
@@ -236,7 +256,17 @@ pub fn popup(t: Tokens, ctx: &egui::Context, id: &str, anchor: Rect, bounds: Rec
 /// A bottom sheet of `height` with a grab bar; a tap on the scrim closes it. `add` draws into
 /// the sheet's inner rectangle. Returns true when it should close.
 pub fn sheet(t: Tokens, ctx: &egui::Context, id: &str, bounds: Rect, height: f32, u: f32, add: impl FnOnce(&mut Ui, Rect)) -> bool {
-    let dismissed = scrim(ctx, &format!("{id}-scrim"), bounds, 140);
+    sheet_over(t, ctx, id, bounds, height, u, 140, add)
+}
+
+/// A bottom sheet that leaves the picture above it as bright as it is (choosing a colour).
+pub fn sheet_clear(t: Tokens, ctx: &egui::Context, id: &str, bounds: Rect, height: f32, u: f32, add: impl FnOnce(&mut Ui, Rect)) -> bool {
+    sheet_over(t, ctx, id, bounds, height, u, 0, add)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sheet_over(t: Tokens, ctx: &egui::Context, id: &str, bounds: Rect, height: f32, u: f32, dim: u8, add: impl FnOnce(&mut Ui, Rect)) -> bool {
+    let dismissed = scrim(ctx, &format!("{id}-scrim"), bounds, dim);
     let h = height.min(bounds.height());
     let r = Rect::from_min_size(pos2(bounds.min.x, bounds.max.y - h), vec2(bounds.width(), h));
     overlay(ctx, id, r, |ui| {
@@ -250,7 +280,19 @@ pub fn sheet(t: Tokens, ctx: &egui::Context, id: &str, bounds: Rect, height: f32
 
 /// A list row: optional icon, label, optional right-hand detail, optional check. Returns taps.
 #[allow(clippy::too_many_arguments)]
-pub fn list_row(app: &mut EffectcraftApp, ui: &mut Ui, width: f32, h: f32, icon: Option<Icon>, label: &str, detail: Option<&str>, checked: Option<bool>, enabled: bool, id: &str, u: f32) -> bool {
+pub fn list_row(
+    app: &mut EffectcraftApp,
+    ui: &mut Ui,
+    width: f32,
+    h: f32,
+    icon: Option<Icon>,
+    label: &str,
+    detail: Option<&str>,
+    checked: Option<bool>,
+    enabled: bool,
+    id: &str,
+    u: f32,
+) -> bool {
     let t = app.tokens;
     let (r, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
     let resp = tap(app, ui, r, id, label);
@@ -261,7 +303,12 @@ pub fn list_row(app: &mut EffectcraftApp, ui: &mut Ui, width: f32, h: f32, icon:
     let col = if enabled { t.text } else { t.text_faint };
     let mut x = r.min.x + 12.0 * u;
     if let Some(icon) = icon {
-        crate::icons::paint(p, Rect::from_center_size(pos2(x + 11.0 * u, r.center().y), vec2(22.0 * u, 22.0 * u)), icon, if enabled { t.icon_active } else { t.text_faint });
+        crate::icons::paint(
+            p,
+            Rect::from_center_size(pos2(x + 11.0 * u, r.center().y), vec2(22.0 * u, 22.0 * u)),
+            icon,
+            if enabled { t.icon_active } else { t.text_faint },
+        );
         x += 34.0 * u;
     } else if checked.is_some() {
         if checked == Some(true) {
@@ -284,5 +331,5 @@ pub fn list_row(app: &mut EffectcraftApp, ui: &mut Ui, width: f32, h: f32, icon:
 pub fn heading(app: &EffectcraftApp, ui: &mut Ui, width: f32, text: &str, u: f32) {
     let t = app.tokens;
     let (r, _) = ui.allocate_exact_size(vec2(width, 30.0 * u), Sense::hover());
-    ui.painter().text(pos2(r.min.x + 6.0 * u, r.max.y - 8.0 * u), Align2::LEFT_CENTER, text, Tokens::semibold(12.0), t.text_dim);
+    ui.painter().text(pos2(r.min.x + 14.0 * u, r.max.y - 10.0 * u), Align2::LEFT_CENTER, text, Tokens::semibold(12.0), t.text_dim);
 }

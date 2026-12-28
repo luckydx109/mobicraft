@@ -91,7 +91,8 @@ impl Session {
             self.apply_cache_budgets();
             // Frontends re-apply their preview cache budget.
             self.prefs_revision += 1;
-            if after.reduced && !before.reduced {
+            // A phone is nearly always short of free memory: nothing to tell anyone there.
+            if after.reduced && !before.reduced && !cfg!(target_os = "android") {
                 self.toast("The system is low on memory: cache sizes were reduced");
             }
         }

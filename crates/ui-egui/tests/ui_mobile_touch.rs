@@ -1,32 +1,35 @@
 //! The phone taps with a finger, not a mouse: egui-winit sends Touch events, then a pointer press
 //! and release, and `PointerGone` as soon as the finger lifts (there is no hover on a touch
-//! screen). These tests use that event sequence, so they catch buttons that only work for a mouse.
+//! screen). These tests use that event sequence, so they catch controls that only work for a mouse.
 use effectcraft_engine::Session;
-use effectcraft_engine::project::ItemId;
-use effectcraft_ui_egui::{EffectcraftApp, mobile};
-use egui::{Event, Pos2, pos2};
+use effectcraft_engine::project::{ItemId, Layer};
+use effectcraft_ui_egui::{EffectcraftApp, mobile, mobile_props};
+use egui::{Event, Pos2, Rect, TouchDeviceId, TouchId, TouchPhase, pos2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
 use serde_json::json;
 
 const W: f32 = 400.0;
 const H: f32 = 860.0;
+type App = Harness<'static, EffectcraftApp>;
 
-pub fn session() -> Session {
+fn session() -> Session {
     let mut s = Session::default();
     let main = s.execute("comp.new", json!({"name": "Main Comp", "width": 1080, "height": 1920, "duration": 8})).unwrap()["comp"].as_u64().unwrap();
     s.state.open_comps = vec![ItemId(main)];
     s.state.active_comp = Some(ItemId(main));
-    let _ = s.execute("layer.newSolid", json!({"name": "Background", "color": [0.10, 0.12, 0.30]}));
-    let _ = s.execute("layer.newText", json!({"text": "EffectCraft"}));
-    let _ = s.execute("layer.newNull", json!({}));
+    s.execute("layer.newSolid", json!({"name": "Back", "color": "#1a1f4d"})).unwrap();
+    s.execute("layer.newShape", json!({"kind": "star", "name": "Star"})).unwrap();
+    s.execute("layer.newText", json!({"text": "Hello", "name": "Words"})).unwrap();
+    s.execute("edit.deselectAll", json!({})).unwrap();
     s
 }
 
-fn phone(s: Session, size: egui::Vec2) -> Harness<'static, EffectcraftApp> {
+fn phone() -> App {
     mobile::set_forced(true);
-    let mut h = Harness::builder().with_size(size).build_eframe(move |_| {
-        let mut app = EffectcraftApp::new(s);
+    mobile::set_data_dir(&std::env::temp_dir().join(format!("mobicraft-tests-{}", std::process::id())).to_string_lossy());
+    mobile_props::reset();
+    let mut h = Harness::builder().with_size(vec2(W, H)).with_step_dt(1.0 / 60.0).build_eframe(move |_| {
+        let mut app = EffectcraftApp::new(session());
         app.ui.start_screen = false;
         app
     });
@@ -34,156 +37,225 @@ fn phone(s: Session, size: egui::Vec2) -> Harness<'static, EffectcraftApp> {
     h
 }
 
-fn id_rect(h: &Harness<'_, EffectcraftApp>, id: &str) -> Option<egui::Rect> {
-    h.state().auto.previous.iter().chain(h.state().auto.elements.iter()).find(|e| e.id == id).map(|e| egui::Rect::from_min_size(pos2(e.rect[0], e.rect[1]), egui::vec2(e.rect[2], e.rect[3])))
+fn find(h: &App, id: &str) -> Option<Rect> {
+    h.state()
+        .auto
+        .previous
+        .iter()
+        .chain(h.state().auto.elements.iter())
+        .find(|e| e.id == id)
+        .map(|e| Rect::from_min_size(pos2(e.rect[0], e.rect[1]), vec2(e.rect[2], e.rect[3])))
 }
 
-fn touch_tap(h: &mut Harness<'_, EffectcraftApp>, p: Pos2) {
-    let (dev, id) = (egui::TouchDeviceId(0), egui::TouchId(0));
-    h.event(Event::Touch { device_id: dev, id, phase: egui::TouchPhase::Start, pos: p, force: None });
-    h.event(Event::PointerMoved(p));
-    h.event(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
-    h.step();
-    h.step();
-    h.event(Event::Touch { device_id: dev, id, phase: egui::TouchPhase::End, pos: p, force: None });
-    h.event(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
-    h.event(Event::PointerGone);
-    h.step();
-    h.run_steps(8);
+fn touch(h: &mut App, finger: u64, phase: TouchPhase, pos: Pos2) {
+    h.event(Event::Touch { device_id: TouchDeviceId(0), id: TouchId(finger), phase, pos, force: None });
 }
 
-fn tap_id(h: &mut Harness<'_, EffectcraftApp>, id: &str) {
-    let r = id_rect(h, id).unwrap_or_else(|| panic!("{id} is not on screen"));
-    touch_tap(h, r.center());
+fn press(h: &mut App, pos: Pos2, pressed: bool) {
+    h.event(Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
 }
 
-fn touch_drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2) {
-    let (dev, id) = (egui::TouchDeviceId(0), egui::TouchId(0));
-    h.event(Event::Touch { device_id: dev, id, phase: egui::TouchPhase::Start, pos: from, force: None });
+fn drag(h: &mut App, from: Pos2, to: Pos2) {
+    touch(h, 0, TouchPhase::Start, from);
     h.event(Event::PointerMoved(from));
-    h.event(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    press(h, from, true);
     h.step();
     for i in 1..=8 {
         let p = from + (to - from) * (i as f32 / 8.0);
-        h.event(Event::Touch { device_id: dev, id, phase: egui::TouchPhase::Move, pos: p, force: None });
+        touch(h, 0, TouchPhase::Move, p);
         h.event(Event::PointerMoved(p));
         h.step();
     }
-    h.event(Event::Touch { device_id: dev, id, phase: egui::TouchPhase::End, pos: to, force: None });
-    h.event(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    // Rest before lifting, so nothing glides on.
+    h.run_steps(8);
+    touch(h, 0, TouchPhase::End, to);
+    press(h, to, false);
     h.event(Event::PointerGone);
     h.step();
     h.run_steps(6);
 }
 
-fn comps(h: &Harness<'_, EffectcraftApp>) -> usize {
-    h.state().session.project.comps().count()
+fn tap(h: &mut App, id: &str) {
+    let r = find(h, id).unwrap_or_else(|| panic!("{id} is not on screen"));
+    tap_at(h, r.center());
+}
+
+fn tap_at(h: &mut App, p: Pos2) {
+    touch(h, 0, TouchPhase::Start, p);
+    h.event(Event::PointerMoved(p));
+    press(h, p, true);
+    h.step();
+    h.step();
+    touch(h, 0, TouchPhase::End, p);
+    press(h, p, false);
+    h.event(Event::PointerGone);
+    h.step();
+    h.run_steps(8);
+}
+
+fn layer(h: &App, name: &str) -> Layer {
+    h.state().session.active_comp().unwrap().layer_by_name(name).unwrap().clone()
+}
+
+fn names(h: &App) -> Vec<String> {
+    h.state().session.active_comp().unwrap().layers.iter().map(|l| l.name.clone()).collect()
+}
+
+fn head_x(h: &App) -> f32 {
+    find(h, "mobile.timeline.playhead").expect("the playhead").center().x
+}
+
+/// The layer's name on the left of the timeline.
+fn row(h: &App, name: &str) -> Rect {
+    let id = layer(h, name).id.0;
+    find(h, &format!("mobile.layer.row.{id}")).unwrap_or_else(|| panic!("no row for {name}"))
 }
 
 #[test]
-fn plus_next_to_the_comp_tabs_creates_a_composition() {
-    let mut h = phone(session(), egui::vec2(W, H));
-    let before = comps(&h);
-    tap_id(&mut h, "mobile.nav.new");
-    assert!(id_rect(&h, "mobile.comp.ok").is_some(), "the + opens the New Composition page");
-    tap_id(&mut h, "mobile.comp.ok");
-    assert_eq!(comps(&h), before + 1, "OK creates the composition");
-    assert!(id_rect(&h, "mobile.comp.ok").is_none(), "and the page closes");
+fn a_finger_on_the_ruler_scrubs_and_the_playhead_stays() {
+    let mut h = phone();
+    let x = head_x(&h);
+    let tl = find(&h, "mobile.timeline").unwrap();
+    let y = tl.min.y + 14.0;
+    drag(&mut h, pos2(350.0, y), pos2(250.0, y));
+    let t = h.state().session.time().seconds();
+    assert!(t > 0.2, "sliding the ruler left goes forward in time: {t}");
+    assert_eq!(head_x(&h), x, "the playhead stands still, the time moves under it");
+    drag(&mut h, pos2(250.0, y), pos2(390.0, y));
+    assert!(h.state().session.time().seconds() < t);
 }
 
 #[test]
-fn camera_view_menu_opens_with_a_3d_layer() {
-    let mut s = session();
-    let comp = s.state.active_comp.unwrap().0;
-    let _ = s.execute("layer.newCamera", json!({"comp": comp, "name": "Camera 1", "type": "twoNode"}));
-    let layer = s.state.selected_layers.first().map(|l| l.0);
-    let first = s.project.comp(effectcraft_engine::project::ItemId(comp)).map(|c| c.layers[0].id.0).or(layer).unwrap();
-    let _ = s.execute("layer.setSwitch", json!({"comp": comp, "layers": [first], "switch": "threeD", "value": true}));
-    let mut h = phone(s, egui::vec2(W, H));
-    // The viewer's strip scrolls: slide it to the camera-view button.
-    let y = id_rect(&h, "mobile.view.mag").unwrap().center().y;
-    for _ in 0..8 {
-        if id_rect(&h, "mobile.view.3d").is_some_and(|r| r.center().x > 0.0 && r.center().x < W) {
-            break;
-        }
-        touch_drag(&mut h, pos2(360.0, y), pos2(40.0, y));
-    }
-    assert!(h.state().session.active_comp().unwrap().has_3d(), "the comp has a 3D layer, so the 3D views are enabled");
-    tap_id(&mut h, "mobile.view.3d");
-    let rows: Vec<String> = h.state().auto.previous.iter().filter(|e| e.id.starts_with("mobile.view.3d.")).map(|e| e.id.clone()).collect();
-    assert!(rows.len() >= 6, "the camera-view menu lists the views (Active Camera, Front, Left, Top ...): {rows:?}");
-    // Picking a view changes the comp's 3D view.
-    let cid = h.state().session.active_comp_id().unwrap();
-    let cur = |h: &Harness<'_, EffectcraftApp>| h.state().session.state.views3d.get(&cid).map(|v| v.current.id().to_string()).unwrap_or_default();
-    let before = cur(&h);
-    tap_id(&mut h, "mobile.view.3d.1");
-    assert_ne!(cur(&h), before, "the picked view is applied");
-}
-
-/// Open a section of the + panel by its tab (sliding the strip as needed).
-fn open_section(h: &mut Harness<'_, EffectcraftApp>, label: &str) {
-    tap_id(h, "mobile.plus");
-    let id = format!("mobile.plus.{label}");
-    let y = id_rect(h, "mobile.plus.Info").or_else(|| id_rect(h, "mobile.plus.Assets")).map(|r| r.center().y).expect("the + panel's tab strip");
-    for _ in 0..14 {
-        let Some(r) = id_rect(h, &id) else { break };
-        if r.min.x >= 0.0 && r.max.x <= W + 1.0 {
-            break;
-        }
-        if r.min.x < 0.0 {
-            touch_drag(h, pos2(60.0, y), pos2(360.0, y));
-        } else {
-            touch_drag(h, pos2(360.0, y), pos2(60.0, y));
-        }
-    }
-    tap_id(h, &id);
+fn tapping_a_layer_selects_it_and_empty_space_lets_go() {
+    let mut h = phone();
+    let id = layer(&h, "Star").id;
+    let r = row(&h, "Star");
+    tap_at(&mut h, r.center());
+    assert_eq!(h.state().session.state.selected_layers, vec![id]);
+    let tl = find(&h, "mobile.timeline").unwrap();
+    tap_at(&mut h, pos2(300.0, tl.max.y - 8.0));
+    assert!(h.state().session.state.selected_layers.is_empty());
 }
 
 #[test]
-fn fill_and_stroke_section_edits_the_tool_paint() {
-    use effectcraft_engine::commands::shape_tool::PaintKind;
-    let mut h = phone(session(), egui::vec2(W, H));
-    open_section(&mut h, "Fill & Stroke");
-    for id in ["mobile.style.fill.kind.none", "mobile.style.fill.swatch", "mobile.style.stroke.kind.solid", "mobile.style.fill.opacity.inc", "mobile.style.fill.blend"] {
-        let r = id_rect(&h, id).unwrap_or_else(|| panic!("{id} is on the panel"));
-        assert!(r.min.x >= 0.0 && r.max.x <= W + 1.0, "{id} must not be cut off at the sides: {r:?}");
+fn a_selected_layer_moves_and_trims_in_one_undo_step() {
+    let mut h = phone();
+    let r = row(&h, "Star");
+    tap_at(&mut h, r.center());
+    let undos = |h: &App| h.state().session.history.undo.len();
+    let n = undos(&h);
+    let start = layer(&h, "Star").in_point.seconds();
+    let y = row(&h, "Star").center().y;
+    drag(&mut h, pos2(250.0, y), pos2(310.0, y));
+    let moved = layer(&h, "Star").in_point.seconds();
+    assert!(moved > start + 0.1, "{start} -> {moved}");
+    assert_eq!(undos(&h), n + 1);
+    // The left edge trims: the start moves, the end stays.
+    let out = layer(&h, "Star").out_point.seconds();
+    let edge = find(&h, &format!("mobile.layer.trimIn.{}", layer(&h, "Star").id.0)).expect("the trim handle");
+    drag(&mut h, edge.center(), edge.center() + vec2(60.0, 0.0));
+    let l = layer(&h, "Star");
+    assert!(l.in_point.seconds() > moved + 0.1 && (l.out_point.seconds() - out).abs() < 1e-6, "{moved} -> {:?}", l.in_point);
+    assert_eq!(undos(&h), n + 2);
+}
+
+#[test]
+fn an_unselected_layer_does_not_move_by_accident() {
+    let mut h = phone();
+    let before = layer(&h, "Star").in_point;
+    let y = row(&h, "Star").center().y;
+    drag(&mut h, pos2(330.0, y), pos2(230.0, y));
+    assert_eq!(layer(&h, "Star").in_point, before);
+    assert!(h.state().session.time().seconds() > 0.0, "it scrubs instead");
+}
+
+#[test]
+fn holding_a_name_picks_the_layer_up() {
+    let mut h = phone();
+    assert_eq!(names(&h), ["Words", "Star", "Back"]);
+    let from = row(&h, "Words").center();
+    let to = pos2(from.x, row(&h, "Back").max.y + 4.0);
+    // Hold, then drag.
+    touch(&mut h, 0, TouchPhase::Start, from);
+    h.event(Event::PointerMoved(from));
+    press(&mut h, from, true);
+    h.run_steps(40);
+    for i in 1..=8 {
+        let p = from + (to - from) * (i as f32 / 8.0);
+        touch(&mut h, 0, TouchPhase::Move, p);
+        h.event(Event::PointerMoved(p));
+        h.step();
     }
-    // Fill: None switches it off, Solid brings it back.
-    assert_eq!(h.state().session.state.shape_tool.fill.kind, PaintKind::Solid);
-    tap_id(&mut h, "mobile.style.fill.kind.none");
-    assert_eq!(h.state().session.state.shape_tool.fill.kind, PaintKind::None, "tapping None switches the fill off");
-    tap_id(&mut h, "mobile.style.fill.kind.solid");
-    assert_eq!(h.state().session.state.shape_tool.fill.kind, PaintKind::Solid);
-    // Stroke: kind and width. The panel scrolls: slide it up to reach the lower cards.
-    let slide_to = |h: &mut Harness<'_, EffectcraftApp>, id: &str| {
-        for _ in 0..8 {
-            let r = id_rect(h, id).unwrap_or_else(|| panic!("{id} is on the panel"));
-            if r.center().y < H - 60.0 && r.center().y > 300.0 {
-                return;
-            }
-            touch_drag(h, pos2(200.0, 720.0), pos2(200.0, 380.0));
-        }
-        panic!("{id} never scrolled into view");
-    };
-    slide_to(&mut h, "mobile.style.stroke.kind.solid");
-    tap_id(&mut h, "mobile.style.stroke.kind.solid");
-    assert_eq!(h.state().session.state.shape_tool.stroke.kind, PaintKind::Solid);
-    let w0 = h.state().session.state.shape_tool.stroke_width;
-    slide_to(&mut h, "mobile.style.strokeWidth.inc");
-    tap_id(&mut h, "mobile.style.strokeWidth.inc");
-    assert!(h.state().session.state.shape_tool.stroke_width > w0, "the + steps the stroke width up");
-    slide_to(&mut h, "mobile.style.strokeWidth.8");
-    tap_id(&mut h, "mobile.style.strokeWidth.8");
-    assert_eq!(h.state().session.state.shape_tool.stroke_width, 8.0);
-    // Opacity of the fill.
-    let o0 = h.state().session.state.shape_tool.fill.opacity;
-    for _ in 0..8 {
-        if id_rect(&h, "mobile.style.fill.opacity.dec").is_some_and(|r| r.center().y > 540.0 && r.center().y < H - 60.0) {
-            break;
-        }
-        touch_drag(&mut h, pos2(200.0, 560.0), pos2(200.0, 850.0));
+    touch(&mut h, 0, TouchPhase::End, to);
+    press(&mut h, to, false);
+    h.event(Event::PointerGone);
+    h.run_steps(8);
+    assert_eq!(names(&h), ["Star", "Back", "Words"]);
+}
+
+#[test]
+fn two_fingers_zoom_the_timeline() {
+    let mut h = phone();
+    let tl = find(&h, "mobile.timeline").unwrap();
+    let y = tl.max.y - 60.0;
+    // How far apart two keyframes are drawn is the zoom.
+    let id = layer(&h, "Star").id.0;
+    for t in [0.0, 1.0] {
+        h.state_mut().session.execute("prop.addKey", json!({"layer": id, "path": "transform/opacity", "time": t, "value": t * 50.0})).unwrap();
     }
-    let dec = id_rect(&h, "mobile.style.fill.opacity.dec").unwrap();
-    tap_id(&mut h, "mobile.style.fill.opacity.dec");
-    assert!(h.state().session.state.shape_tool.fill.opacity < o0, "the - lowers the fill opacity (button at {dec:?}, opacity {o0} -> {})", h.state().session.state.shape_tool.fill.opacity);
+    h.run_steps(3);
+    let uid = layer(&h, "Star").props.prop("transform/opacity").unwrap().uid;
+    let key = |h: &App, i: usize| find(h, &format!("mobile.key.{id}.{uid}.{i}")).expect("a keyframe").center().x;
+    tap(&mut h, &format!("mobile.layer.open.{id}"));
+    let w0 = key(&h, 1) - key(&h, 0);
+    let (a, b) = (pos2(200.0, y), pos2(260.0, y));
+    touch(&mut h, 0, TouchPhase::Start, a);
+    h.event(Event::PointerMoved(a));
+    press(&mut h, a, true);
+    h.step();
+    touch(&mut h, 1, TouchPhase::Start, b);
+    h.step();
+    let time = h.state().session.time();
+    for i in 1..=8 {
+        let d = i as f32 * 8.0;
+        touch(&mut h, 0, TouchPhase::Move, a - vec2(d, 0.0));
+        touch(&mut h, 1, TouchPhase::Move, b + vec2(d, 0.0));
+        h.step();
+    }
+    touch(&mut h, 1, TouchPhase::End, b);
+    touch(&mut h, 0, TouchPhase::End, a);
+    press(&mut h, a, false);
+    h.event(Event::PointerGone);
+    h.run_steps(8);
+    assert!(h.state().session.time() == time, "pinching does not scrub");
+    let w1 = key(&h, 1) - key(&h, 0);
+    assert!(w1 > w0 * 1.5, "{w0} -> {w1}");
+}
+
+#[test]
+fn lists_scroll_by_dragging_and_do_not_press_what_is_under_the_finger() {
+    let mut h = phone();
+    let r = row(&h, "Star");
+    tap_at(&mut h, r.center());
+    tap(&mut h, "mobile.dock.effects");
+    tap(&mut h, "mobile.fx.add");
+    let first = find(&h, "mobile.fx.add.ec.blur.gaussian").expect("the first effects").min.y;
+    let p = find(&h, "mobile.fx.add.ec.blur.gaussian").unwrap().center();
+    drag(&mut h, p, p - vec2(0.0, 120.0));
+    let now = find(&h, "mobile.fx.add.ec.blur.gaussian").map_or(-1.0, |r| r.min.y);
+    assert!(now < first - 60.0, "the list slid: {first} -> {now}");
+    assert_eq!(layer(&h, "Star").effects().map_or(0, |g| g.groups().count()), 0, "and nothing was added");
+}
+
+#[test]
+fn a_finger_on_the_picture_moves_the_selected_layer() {
+    let mut h = phone();
+    let r = row(&h, "Star");
+    tap_at(&mut h, r.center());
+    let pos = |h: &App| layer(h, "Star").props.prop("transform/position").unwrap().value.components();
+    let before = pos(&h);
+    let c = find(&h, "panel.Composition").unwrap().center();
+    drag(&mut h, c, c + vec2(40.0, 30.0));
+    let after = pos(&h);
+    assert!(after[0] > before[0] + 20.0 && after[1] > before[1] + 20.0, "{before:?} -> {after:?}");
 }

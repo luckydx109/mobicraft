@@ -1616,7 +1616,12 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             (Chip::Text("Next Key", 76.0), false, "nextKey", "Go to Next Keyframe (K)"),
             (Chip::Text("Twirl", 58.0), false, "twirl", "Expand / collapse the selected layers' properties"),
             (Chip::Icon(Icon::MotionBlur), comp.enable_motion_blur, "motionBlur", "Enables Motion Blur for all layers with the Motion Blur switch set"),
-            (Chip::Icon(Icon::FrameBlend), comp.enable_frame_blending, "frameBlending", "Enables Frame Blending for all layers with the Frame Blend switch set"),
+            (
+                Chip::Icon(Icon::FrameBlend),
+                comp.enable_frame_blending,
+                "frameBlending",
+                "Enables Frame Blending for all layers with the Frame Blend switch set",
+            ),
             (Chip::Icon(Icon::Shy), comp.hide_shy, "hideShy", "Hides all layers for which the Shy switch is set"),
             (Chip::Icon(Icon::Draft3D), comp.draft_3d, "draft3d", "Draft 3D"),
             (Chip::Icon(Icon::Flowchart), false, "flowchart", "Composition Mini-Flowchart"),
@@ -3432,7 +3437,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     if max_scroll > 0.0 {
         // The layer rows' scroll bar, on the right edge beside the time graph.
-        let track = Rect::from_min_max(pos2(rect.max.x - if mobile { 16.0 } else { 6.0 }, rows_rect.min.y + 1.0), pos2(rect.max.x - 2.0, rows_rect.max.y - 1.0));
+        let track =
+            Rect::from_min_max(pos2(rect.max.x - if mobile { 16.0 } else { 6.0 }, rows_rect.min.y + 1.0), pos2(rect.max.x - 2.0, rows_rect.max.y - 1.0));
         app.ui.timeline.scroll_y = widgets::scroll_bar(ui, &mut app.auto, "timeline.scroll", track, app.ui.timeline.scroll_y, max_scroll, &t);
     }
     let tgl = Rect::from_min_size(pos2(footer.min.x + 10.0, footer.min.y + 3.0), vec2(150.0, 18.0));

@@ -50,6 +50,11 @@ Screenshots of EffectCraft itself, rendered headlessly, showing only procedurall
 
 | Asset | Author | Source | Licence |
 |---|---|---|---|
+| `docs/images/mobicraft-hero.png` | Mobicraft contributors | Original work: screenshot of Mobicraft (Mobicraft on three phones) | MIT OR Apache-2.0 |
+| `docs/images/mobicraft-transform.png` | Mobicraft contributors | Original work: screenshot of Mobicraft (Mobicraft Transform panel) | MIT OR Apache-2.0 |
+| `docs/images/mobicraft-add.png` | Mobicraft contributors | Original work: screenshot of Mobicraft (Mobicraft Add panel) | MIT OR Apache-2.0 |
+| `docs/images/mobicraft-export.png` | Mobicraft contributors | Original work: screenshot of Mobicraft (Mobicraft Export page) | MIT OR Apache-2.0 |
+| `docs/images/mobicraft-home.png` | Mobicraft contributors | Original work: screenshot of Mobicraft (Mobicraft Home screen) | MIT OR Apache-2.0 |
 | `docs/images/effectcraft-hero.png` | EffectCraft contributors | Original work: screenshot of EffectCraft (EffectCraft main window) | MIT OR Apache-2.0 |
 | `docs/images/effectcraft-3d.png` | EffectCraft contributors | Original work: screenshot of EffectCraft (EffectCraft Classic 3D) | MIT OR Apache-2.0 |
 | `docs/images/effectcraft-graph-editor.png` | EffectCraft contributors | Original work: screenshot of EffectCraft (EffectCraft Graph Editor) | MIT OR Apache-2.0 |
@@ -123,4 +128,6 @@ under [`docs/brand/LICENSE-brand.txt`](docs/brand/LICENSE-brand.txt). Forks and 
 | `docs/brand/artcraft-mark.png` | ArtCraft Team | Original work: first-party ArtCraft brand mark (ArtCraft symbol ("A" mark), blue) | ArtCraft brand terms, not open source (`docs/brand/LICENSE-brand.txt`) |
 | `docs/brand/artcraft-mark.svg` | ArtCraft Team | Original work: first-party ArtCraft brand mark (ArtCraft symbol ("A" mark), blue) | ArtCraft brand terms, not open source (`docs/brand/LICENSE-brand.txt`) |
 
+- Phone design icons, sample footage and beat, all drawn or synthesised in code: `design/mobile/ui.js`, `design/mobile/engine.js` (original work, MIT OR Apache-2.0).
+- Country outlines in `design/mobile/world.js`: Natural Earth 1:110m (public domain, https://www.naturalearthdata.com), converted from world-atlas 2.0.2 (Michael Bostock, https://github.com/topojson/world-atlas, ISC).
 - Appearance theme previews, drawn procedurally from original shapes: `crates/ui-egui/src/panels/settings.rs` (original work, MIT OR Apache-2.0).

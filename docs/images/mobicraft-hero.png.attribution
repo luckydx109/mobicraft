@@ -1,0 +1,8 @@
+asset:        mobicraft-hero.png
+title:        Mobicraft on three phones
+author:       Mobicraft contributors
+source:       original work (headless render of the phone UI via crates/ui-egui/examples/snapshot.rs)
+license:      MIT OR Apache-2.0
+license-file:
+added:        2026-12-28 by Claude (agent) for luckydx109
+notes:        Composite of three screenshots of the phone UI (effects, timeline, graph) with the app's own mark and Inter type. The composition shown ("Launch Teaser") was made with the app's own shapes, text and effects.

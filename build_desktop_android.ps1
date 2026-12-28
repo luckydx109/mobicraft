@@ -1,10 +1,10 @@
-# EffectCraft - 1-Click Desktop UI on Android Build Script
-# This builds the complete, unmodified EffectCraft Desktop UI and packages EffectCraft-Mobile.apk (arm64-v8a).
+# Mobicraft: build the Android app on Windows
+# This builds the phone editor and packages Mobicraft.apk (arm64-v8a).
 
 $ErrorActionPreference = "Stop"
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  EffectCraft: Building Desktop UI for Android Mobile      " -ForegroundColor Cyan
+Write-Host "  Mobicraft: Building the Android app      " -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
 # 1. Environment paths configuration
@@ -101,7 +101,7 @@ Copy-Item -Path $SoSource -Destination "$JniTargetDir\libeffectcraft.so" -Force
 Write-Host "  -> Successfully deployed libeffectcraft.so (arm64-v8a)" -ForegroundColor Green
 
 # 5. Package Direct Installable APK
-Write-Host "[4/5] Packaging EffectCraft-Mobile.apk directly..." -ForegroundColor Yellow
+Write-Host "[4/5] Packaging Mobicraft.apk directly..." -ForegroundColor Yellow
 $BuildDir = "$WorkspaceRoot\target\android_apk_build"
 New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
 
@@ -110,7 +110,7 @@ $Manifest = "$WorkspaceRoot\apps\effectcraft-android\app\src\main\AndroidManifes
 $ResZip = "$BuildDir\res.zip"
 $UnsignedApk = "$BuildDir\unsigned.apk"
 $AlignedApk = "$BuildDir\aligned.apk"
-$FinalApk = "$WorkspaceRoot\EffectCraft-Mobile.apk"
+$FinalApk = "$WorkspaceRoot\Mobicraft.apk"
 
 # Java: MainActivity (the gallery / file manager pickers) -> classes.dex
 $JavaSrc = "$WorkspaceRoot\apps\effectcraft-android\app\src\main\java"
@@ -175,10 +175,10 @@ Write-Host "[5/5] Checking connected Android device..." -ForegroundColor Yellow
 if (Get-Command "adb.exe" -ErrorAction SilentlyContinue) {
     $devices = & adb devices | Where-Object { $_ -match "\tdevice$" }
     if ($devices) {
-        Write-Host "Connected phone found! Installing EffectCraft-Mobile.apk..." -ForegroundColor Cyan
+        Write-Host "Connected phone found! Installing Mobicraft.apk..." -ForegroundColor Cyan
         & adb install -r $FinalApk
         Write-Host "App installed! Launching on phone..." -ForegroundColor Green
-        & adb shell am start -n ai.storyteller.effectcraft/.MainActivity
+        & adb shell am start -n app.mobicraft.editor/.MainActivity
     } else {
         Write-Host "No phone connected via USB. You can copy '$FinalApk' to your phone and install it!" -ForegroundColor White
     }

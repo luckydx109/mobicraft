@@ -30,7 +30,10 @@ pub mod mobile_home;
 pub mod mobile_import;
 pub mod mobile_kit;
 pub mod mobile_menu;
+pub mod mobile_panels;
+pub mod mobile_props;
 pub mod mobile_style;
+pub mod mobile_timeline;
 pub mod mobile_viewbar;
 pub mod native_menu;
 pub mod panels;
@@ -195,7 +198,18 @@ pub struct Hooks {
     /// Android: called once per frame by the phone shell, so the host can finish work that waits
     /// on the system (a file dialog the user is answering in another app).
     pub poll_host: Option<Box<dyn Fn()>>,
+    /// Android: show the system's text dialog with (title, text). `false`: it could not be
+    /// opened (the phone shell then shows its own sheet).
+    pub edit_text: Option<Box<dyn Fn(&str, &str) -> bool>>,
+    /// Android: `None` while the user is still typing; then, once, the text (`Some(None)`:
+    /// cancelled).
+    pub take_text: Option<TakeTextFn>,
+    /// Android: copy a finished export into the phone's gallery (the system says so itself).
+    pub save_to_gallery: Option<Box<dyn Fn(&str)>>,
 }
+
+/// See [`Hooks::take_text`].
+pub type TakeTextFn = Box<dyn Fn() -> Option<Option<String>>>;
 
 impl Hooks {
     /// The host's save dialog for `default` (a file name or path), offering its extension: the
@@ -1739,8 +1753,12 @@ impl EffectcraftApp {
         panels::scriptui_view::sync_panels(self);
         panels::scriptui_view::show_windows(self, &ctx);
         panels::learn::coach(self, &ctx);
-        let lift = panels::media_panels::import_card(self, ui, full) + mobile::toast_lift(&ctx);
-        self.draw_toast(ui, full, lift);
+        if mobile::active() {
+            mobile::toast(self, &ctx); // MOBILE-HOOK
+        } else {
+            let lift = panels::media_panels::import_card(self, ui, full);
+            self.draw_toast(ui, full, lift);
+        }
         if self.session.config.is_some() && self.workspace_store.has_changes(&self.ui) && !ctx.input(|i| i.pointer.any_down()) {
             if self.workspace_store.due(ctx.input(|i| i.time)) {
                 self.save_workspace_state();

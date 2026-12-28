@@ -1,10 +1,10 @@
 # Rust
 target/
 **/*.rs.bk
-Cargo.lock
 
 # Android build artifacts
 *.apk
+!download/Mobicraft.apk
 *.idsig
 *.keystore
 *.aab

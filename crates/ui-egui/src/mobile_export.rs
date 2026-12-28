@@ -22,6 +22,9 @@ struct Export {
     path: String,
 }
 
+/// The formats a phone mostly needs: shown without opening More.
+const COMMON: [&str; 5] = ["H.264", "HEVC (H.265)", "Animated GIF", "PNG Sequence", "WAV"];
+
 const RES: [(&str, &str); 4] = [("Full", "full"), ("Half", "half"), ("Third", "third"), ("Quarter", "quarter")];
 
 fn default_path(app: &EffectcraftApp, format: OutputFormat) -> String {
@@ -71,7 +74,8 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
         let head = Rect::from_min_size(r.min, vec2(r.width(), 56.0 * u));
         ui.painter().rect_filled(head, 0.0, t.header_bg);
         ui.painter().line_segment([head.left_bottom(), head.right_bottom()], Stroke::new(1.0, t.app_bg));
-        if kit::icon_tap(app, ui, Rect::from_min_size(head.min, vec2(52.0 * u, head.height())), Icon::ChevronLeft, "Back", false, true, "mobile.export.back", u) {
+        if kit::icon_tap(app, ui, Rect::from_min_size(head.min, vec2(52.0 * u, head.height())), Icon::ChevronLeft, "Back", false, true, "mobile.export.back", u)
+        {
             close = true;
         }
         ui.painter().text(pos2(head.min.x + 52.0 * u, head.center().y), Align2::LEFT_CENTER, "Export", Tokens::semibold(17.0), t.text);
@@ -86,7 +90,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
             if kit::button(app, ui, br, "Stop rendering", Btn::Danger, true, "mobile.export.stop", u) {
                 stop = true;
             }
-        } else if kit::button(app, ui, br, "Start render", Btn::Primary, !formats.is_empty() && comp_info.is_some(), "mobile.export.start", u) {
+        } else if kit::button(app, ui, br, "Export", Btn::Primary, !formats.is_empty() && comp_info.is_some(), "mobile.export.start", u) {
             start = true;
         }
 
@@ -101,12 +105,28 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
             let card_h = 78.0 * u;
             let (cr, _) = ui.allocate_exact_size(vec2(cw, card_h), Sense::hover());
             ui.painter().rect_filled(cr, 14.0 * u, t.hover);
-            widgets::text_fit(ui.painter(), pos2(cr.min.x + 16.0 * u, cr.min.y + 26.0 * u), Align2::LEFT_CENTER, &comp_name, Tokens::semibold(16.0), cw - 32.0 * u, t.text);
+            widgets::text_fit(
+                ui.painter(),
+                pos2(cr.min.x + 16.0 * u, cr.min.y + 26.0 * u),
+                Align2::LEFT_CENTER,
+                &comp_name,
+                Tokens::semibold(16.0),
+                cw - 32.0 * u,
+                t.text,
+            );
             let info = match comp_info {
-                Some((w, h, fps, secs)) => format!("{w} × {h}   ·   {fps:.2} fps   ·   {secs:.1} s"),
+                Some((w, h, fps, secs)) => format!("{w} × {h}  ·  {fps:.2} fps  ·  {secs:.1} s"),
                 None => "No composition open".into(),
             };
-            ui.painter().text(pos2(cr.min.x + 16.0 * u, cr.min.y + 52.0 * u), Align2::LEFT_CENTER, info, Tokens::mono(12.0), t.text_dim);
+            widgets::text_fit(
+                ui.painter(),
+                pos2(cr.min.x + 16.0 * u, cr.min.y + 52.0 * u),
+                Align2::LEFT_CENTER,
+                &info,
+                Tokens::mono(12.0),
+                cw - 32.0 * u,
+                t.text_dim,
+            );
 
             // Format.
             kit::heading(app, ui, cw, "Format", u);
@@ -114,11 +134,28 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
                 let (er, _) = ui.allocate_exact_size(vec2(cw, 44.0 * u), Sense::hover());
                 ui.painter().text(er.min + vec2(6.0 * u, 22.0 * u), Align2::LEFT_CENTER, "Export is not available in this build", Tokens::ui(13.0), t.text_dim);
             }
-            let labels: Vec<String> = formats.iter().map(|f| f.label().to_string()).collect();
-            let sel = formats.iter().position(|f| *f == ex.format);
+            // The usual ones first; the rest open with More.
+            let more_key = Id::new("m-export-more");
+            let more = ctx.data(|d| d.get_temp::<bool>(more_key)).unwrap_or(false);
+            let usual = |f: &OutputFormat| COMMON.contains(&f.label());
+            let mut shown: Vec<OutputFormat> = formats.iter().copied().filter(usual).collect();
+            if more || shown.is_empty() {
+                shown.extend(formats.iter().copied().filter(|f| !usual(f)));
+            } else if !shown.contains(&ex.format) && formats.contains(&ex.format) {
+                shown.push(ex.format);
+            }
+            let mut labels: Vec<String> = shown.iter().map(|f| f.label().to_string()).collect();
+            if shown.len() < formats.len() {
+                labels.push("More".into());
+            }
+            let sel = shown.iter().position(|f| *f == ex.format);
             if let Some(i) = chips(app, ui, cw, &labels, |i| Some(i) == sel, "mobile.export.format", u) {
-                ex.format = formats[i];
-                ex.path = swap_extension(&ex.path, ex.format);
+                if let Some(f) = shown.get(i) {
+                    ex.format = *f;
+                    ex.path = swap_extension(&ex.path, ex.format);
+                } else {
+                    ctx.data_mut(|d| d.insert_temp(more_key, true));
+                }
             }
             // Resolution and quality (movies and still sequences only).
             if !ex.format.is_audio_only() {
@@ -131,7 +168,13 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
                 if let Some((w, h, ..)) = comp_info {
                     let k = [1.0, 0.5, 1.0 / 3.0, 0.25][ex.res];
                     let (rr, _) = ui.allocate_exact_size(vec2(cw, 24.0 * u), Sense::hover());
-                    ui.painter().text(pos2(rr.min.x + 6.0 * u, rr.center().y), Align2::LEFT_CENTER, format!("Output {} × {}", (w as f32 * k).round(), (h as f32 * k).round()), Tokens::ui(12.0), t.text_faint);
+                    ui.painter().text(
+                        pos2(rr.min.x + 6.0 * u, rr.center().y),
+                        Align2::LEFT_CENTER,
+                        format!("Output {} × {}", (w as f32 * k).round(), (h as f32 * k).round()),
+                        Tokens::ui(12.0),
+                        t.text_faint,
+                    );
                 }
                 kit::heading(app, ui, cw, "Quality", u);
                 let labels = vec!["Best".to_string(), "Draft (faster)".to_string()];
@@ -140,17 +183,32 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
                     ex.best = i == 0;
                 }
             }
-            // Destination.
-            kit::heading(app, ui, cw, "Save to", u);
+            // The file's name; it goes to the app's folder, and to the gallery when it is done.
+            kit::heading(app, ui, cw, "File name", u);
             let (fr, _) = ui.allocate_exact_size(vec2(cw, 46.0 * u), Sense::hover());
-            app.auto.add("mobile.export.path", fr, "Save to");
-            ui.painter().rect_filled(fr, 12.0 * u, t.field_bg);
-            let resp = ui.put(fr.shrink2(vec2(12.0 * u, 0.0)), egui::TextEdit::singleline(&mut ex.path).font(Tokens::mono(12.0)).frame(egui::Frame::NONE).vertical_align(egui::Align::Center).margin(vec2(12.0 * u, 0.0)));
-            if resp.has_focus() {
-                ui.painter().rect_stroke(fr, 12.0 * u, Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+            let path = std::path::PathBuf::from(&ex.path);
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if crate::mobile_props::chooser(app, ui, fr, &name, "mobile.export.path", u) {
+                let stem = ex.format.output_stem(&name).trim_end_matches("_[#####]").to_string();
+                crate::mobile_props::ask_local(app, "File name", &stem, false, "export-name");
             }
-            let (nr, _) = ui.allocate_exact_size(vec2(cw, 40.0 * u), Sense::hover());
-            ui.painter().text(pos2(nr.min.x + 6.0 * u, nr.min.y + 18.0 * u), Align2::LEFT_CENTER, "Files are saved inside the app's storage folder.", Tokens::ui(11.5), t.text_faint);
+            if let Some(n) = crate::mobile_props::take_local("export-name") {
+                let n: String = n.trim().chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect();
+                if !n.is_empty() {
+                    ex.path = swap_extension(&path.with_file_name(format!("{n}.{}", ex.format.extension())).to_string_lossy(), ex.format);
+                }
+            }
+            let (nr, _) = ui.allocate_exact_size(vec2(cw, 34.0 * u), Sense::hover());
+            let place = if app.hooks.save_to_gallery.is_some() { "Also saved to your phone's gallery" } else { "Saved in the app's folder." };
+            widgets::text_fit(
+                ui.painter(),
+                pos2(nr.min.x + 14.0 * u, nr.center().y),
+                Align2::LEFT_CENTER,
+                place,
+                Tokens::ui(11.5),
+                cw - 20.0 * u,
+                t.text_faint,
+            );
 
             // Progress and result.
             kit::heading(app, ui, cw, "Status", u);
@@ -158,27 +216,65 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
             ui.painter().rect_filled(sr, 14.0 * u, t.hover);
             if rendering {
                 let frac = progress.as_ref().filter(|p| p.total > 0).map(|p| (p.done as f32 / p.total as f32).clamp(0.0, 1.0)).unwrap_or(0.0);
-                ui.painter().text(pos2(sr.min.x + 16.0 * u, sr.min.y + 26.0 * u), Align2::LEFT_CENTER, format!("Rendering… {:.0}%", frac * 100.0), Tokens::semibold(15.0), t.text);
+                ui.painter().text(
+                    pos2(sr.min.x + 16.0 * u, sr.min.y + 26.0 * u),
+                    Align2::LEFT_CENTER,
+                    format!("Rendering… {:.0}%", frac * 100.0),
+                    Tokens::semibold(15.0),
+                    t.text,
+                );
                 let bar = Rect::from_min_size(pos2(sr.min.x + 16.0 * u, sr.min.y + 50.0 * u), vec2(sr.width() - 32.0 * u, 10.0 * u));
                 ui.painter().rect_filled(bar, 5.0 * u, t.field_bg);
                 ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height())), 5.0 * u, t.accent);
                 if let Some(p) = &progress {
-                    ui.painter().text(pos2(sr.min.x + 16.0 * u, sr.min.y + 76.0 * u), Align2::LEFT_CENTER, format!("Frame {} of {}", p.done, p.total), Tokens::mono(11.5), t.text_dim);
+                    ui.painter().text(
+                        pos2(sr.min.x + 16.0 * u, sr.min.y + 76.0 * u),
+                        Align2::LEFT_CENTER,
+                        format!("Frame {} of {}", p.done, p.total),
+                        Tokens::mono(11.5),
+                        t.text_dim,
+                    );
                 }
             } else {
                 let (title, detail, col) = match latest.as_ref().map(|i| (&i.status, i)) {
                     Some((RenderStatus::Done, it)) => ("Export finished", it.last_output.clone().unwrap_or_default(), Color32::from_rgb(0x4c, 0xc2, 0x7a)),
                     Some((RenderStatus::Failed(e), _)) => ("Export failed", e.clone(), Color32::from_rgb(0xe0, 0x5a, 0x5a)),
                     Some((RenderStatus::UserStopped, _)) => ("Export stopped", "The render was stopped.".to_string(), t.text_dim),
-                    _ => ("Ready to export", "Choose the options above and tap Start render.".to_string(), t.text_dim),
+                    _ => ("Ready to export", "Choose the options above and tap Export.".to_string(), t.text_dim),
                 };
                 ui.painter().text(pos2(sr.min.x + 16.0 * u, sr.min.y + 26.0 * u), Align2::LEFT_CENTER, title, Tokens::semibold(15.0), col);
-                widgets::text_fit(ui.painter(), pos2(sr.min.x + 16.0 * u, sr.min.y + 56.0 * u), Align2::LEFT_CENTER, &detail, Tokens::mono(11.0), sr.width() - 32.0 * u, t.text_dim);
+                widgets::text_fit(
+                    ui.painter(),
+                    pos2(sr.min.x + 16.0 * u, sr.min.y + 56.0 * u),
+                    Align2::LEFT_CENTER,
+                    &detail,
+                    Tokens::mono(11.0),
+                    sr.width() - 32.0 * u,
+                    t.text_dim,
+                );
             }
             ui.add_space(24.0 * u);
         });
     });
 
+    // A finished file goes to the phone's gallery once.
+    let waiting = Id::new("m-export-gallery");
+    if !rendering && ctx.data(|d| d.get_temp::<bool>(waiting)).unwrap_or(false) {
+        match latest.as_ref().map(|i| (&i.status, i.last_output.clone())) {
+            Some((RenderStatus::Done, Some(file))) => {
+                ctx.data_mut(|d| d.insert_temp(waiting, false));
+                if !file.contains("[#")
+                    && let Some(save) = app.hooks.save_to_gallery.as_ref()
+                {
+                    save(&file);
+                }
+            }
+            Some((RenderStatus::Failed(_) | RenderStatus::UserStopped, _)) => {
+                ctx.data_mut(|d| d.insert_temp(waiting, false));
+            }
+            _ => {}
+        }
+    }
     if stop {
         let _ = app.session.execute("renderQueue.stop", json!({}));
     }
@@ -194,7 +290,9 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
                 json!({"format": ex.format.label(), "output": ex.path, "quality": if ex.best { "best" } else { "draft" }, "resolution": RES[ex.res].1}),
             );
             match added.and_then(|_| app.session.execute("renderQueue.render", json!({"wait": false}))) {
-                Ok(_) => {}
+                Ok(_) => {
+                    ctx.data_mut(|d| d.insert_temp(waiting, true));
+                }
                 Err(e) => app.ui.status = format!("Cannot start the render: {e}"),
             }
         }
@@ -215,11 +313,13 @@ fn chips(app: &mut EffectcraftApp, ui: &mut egui::Ui, w: f32, labels: &[String],
     let mut x = 0.0;
     for (i, l) in labels.iter().enumerate() {
         let cw = (ui.painter().layout_no_wrap(l.clone(), Tokens::medium(13.0), Color32::WHITE).size().x + 28.0 * u).min(w);
-        if x + cw > w && !rows.last().unwrap().is_empty() {
+        if x + cw > w && !rows.last().is_none_or(Vec::is_empty) {
             rows.push(vec![]);
             x = 0.0;
         }
-        rows.last_mut().unwrap().push((i, cw));
+        if let Some(row) = rows.last_mut() {
+            row.push((i, cw));
+        }
         x += cw + 8.0 * u;
     }
     for row in rows {
@@ -230,8 +330,18 @@ fn chips(app: &mut EffectcraftApp, ui: &mut egui::Ui, w: f32, labels: &[String],
             cx += cw + 8.0 * u;
             let resp = kit::tap(app, ui, r, &format!("{prefix}.{i}"), &labels[i]);
             let sel = on(i);
-            ui.painter().rect_filled(r, r.height() / 2.0, if sel { t.accent } else if resp.is_pointer_button_down_on() { t.pressed } else { t.hover });
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, &labels[i], Tokens::medium(13.0), if sel { Color32::WHITE } else { t.text });
+            ui.painter().rect_filled(
+                r,
+                r.height() / 2.0,
+                if sel {
+                    t.accent
+                } else if resp.is_pointer_button_down_on() {
+                    t.pressed
+                } else {
+                    t.hover
+                },
+            );
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, &labels[i], Tokens::medium(13.0), if sel { kit::ON_ACCENT } else { t.text });
             if resp.clicked() {
                 hit = Some(i);
             }
