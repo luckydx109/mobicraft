@@ -39,7 +39,7 @@ fn cards(app: &EffectcraftApp) -> Vec<Card> {
             let (detail, icon, comp, file) = match &it.kind {
                 ItemKind::Folder => return None,
                 ItemKind::Comp(c) => (format!("Composition  {}", length(c.duration.seconds())), Icon::Comp, true, false),
-                ItemKind::Solid(_) => ("Colour".to_string(), Icon::Solid, false, false),
+                ItemKind::Solid(_) => ("Color".to_string(), Icon::Solid, false, false),
                 ItemKind::Footage(f) if f.missing => ("File is missing".to_string(), Icon::Info, false, true),
                 ItemKind::Footage(f) => match f.kind {
                     FootageKind::Still => ("Picture".to_string(), Icon::Image, false, true),

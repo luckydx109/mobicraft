@@ -14,7 +14,7 @@ use crate::theme::Tokens;
 
 const EDGES: [(&str, Icon, &str); 6] = [
     ("Left", Icon::AlignLeft, "left"),
-    ("Centre", Icon::AlignCenter, "hcenter"),
+    ("Center", Icon::AlignCenter, "hcenter"),
     ("Right", Icon::AlignRight, "right"),
     ("Top", Icon::AlignTop, "top"),
     ("Middle", Icon::AlignMiddle, "vcenter"),

@@ -28,6 +28,22 @@ pub struct Focus {
 /// Not an engine command: the answer is kept for the page that asked, under the command's field.
 const LOCAL: &str = "mobile.local";
 
+/// Not an engine command either: a color typed as a code, for the command in the parameters.
+const TYPED_COLOR: &str = "mobile.typedColor";
+
+/// `#408CFF`, `408cff` or `48f` as a color.
+fn color_of(text: &str) -> Option<[f32; 3]> {
+    let hex = text.trim().trim_start_matches('#');
+    let part = |a: usize, n: usize| hex.get(a..a + n).and_then(|h| u8::from_str_radix(&if n == 1 { h.repeat(2) } else { h.to_string() }, 16).ok());
+    let n = match hex.len() {
+        6 => 2,
+        3 => 1,
+        _ => return None,
+    };
+    let c = |i| part(i * n, n).map(|v| f32::from(v) / 255.0);
+    Some([c(0)?, c(1)?, c(2)?])
+}
+
 /// Ask for text (or a number, on the keypad) for the page itself; `take_local(key)` has the
 /// answer once it is given.
 pub fn ask_local(app: &mut EffectcraftApp, title: &str, text: &str, numeric: bool, key: &str) {
@@ -80,7 +96,7 @@ pub struct Cmd {
 impl Cmd {
     /// It takes a name: one line, which is mostly replaced as a whole.
     fn is_name(&self) -> bool {
-        self.id == LOCAL || matches!(self.id.as_str(), "layer.rename" | "markers.set" | "project.rename")
+        matches!(self.id.as_str(), LOCAL | TYPED_COLOR | "layer.rename" | "markers.set" | "project.rename")
     }
 
     /// Keeps the answer for `take_local(key)`.
@@ -98,6 +114,15 @@ impl Cmd {
         if self.id == LOCAL {
             let text = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string().trim_end_matches(".0").to_string());
             with(|s| s.local = Some((self.field.clone(), text)));
+            return;
+        }
+        if self.id == TYPED_COLOR {
+            let Some(c) = v.as_str().and_then(color_of) else { return };
+            if with(|s| matches!(s.sheet, Some(Sheet::Color { .. }))) {
+                with(|s| s.typed_color = Some(c));
+            } else if let Some(id) = self.params.get("id").and_then(Json::as_str) {
+                Cmd::new(id, self.params.get("params").cloned().unwrap_or_default(), &self.field).run(app, json!(c), merge);
+            }
             return;
         }
         let mut p = self.params.clone();
@@ -137,8 +162,12 @@ struct State {
     session: u64,
     /// How far one step of the dial goes: ×0.1, ×1, ×10.
     rate: usize,
-    /// Scale's X and Y no longer follow each other.
-    unlinked: bool,
+    /// Properties whose numbers were told to keep their proportions, or not to.
+    links: std::collections::HashMap<u64, bool>,
+    /// A color typed as a code, for the open color sheet.
+    typed_color: Option<[f32; 3]>,
+    /// When the keypad opened: the second tap of a double tap is not for its keys.
+    pad_at: Option<f64>,
     /// The system's text dialog is open for this command.
     asking: Option<Cmd>,
     find: String,
@@ -156,7 +185,9 @@ impl Default for State {
             upright: false,
             session: 0,
             rate: 1,
-            unlinked: false,
+            links: std::collections::HashMap::new(),
+            typed_color: None,
+            pad_at: None,
             asking: None,
             find: String::new(),
             local: None,
@@ -213,10 +244,30 @@ pub fn shown(p: &Property, three_d: bool) -> bool {
 }
 
 /// The property's name, with the effect, mask or shape it belongs to in front.
+/// A group's name as the phone shows it: the engine's own names for the parts of a shape in plain
+/// words, and a number only from the second one on. A name the person gave stays as it is.
+fn group_name(g: &PropGroup) -> String {
+    let Some((base, n)) = g.name.rsplit_once(' ').and_then(|(b, n)| Some((b, n.parse::<u32>().ok()?))) else { return g.name.clone() };
+    let polygon = g.prop("type").is_some_and(|p| p.value == Value::Enum(1));
+    let plain = match (base, g.match_id.as_str()) {
+        ("Rectangle Path", "rect") => "Rectangle",
+        ("Ellipse Path", "ellipse") => "Circle",
+        ("Polystar Path", "star") if polygon => "Polygon",
+        ("Polystar Path", "star") => "Star",
+        ("Fill", "fill") => "Fill",
+        ("Gradient Fill", "gfill") => "Gradient fill",
+        ("Stroke", "stroke") => "Outline",
+        ("Gradient Stroke", "gstroke") => "Gradient outline",
+        ("Path", "path") => "Path",
+        _ => return g.name.clone(),
+    };
+    if n > 1 { format!("{plain} {n}") } else { plain.to_string() }
+}
+
 pub fn label(l: &Layer, p: &Property) -> String {
     let owner = l.props.parent_of(p.uid).filter(|g| g.is_instance() || !matches!(g.match_id.as_str(), "transform" | "text" | "audio" | "cameraOptions"));
     match owner {
-        Some(g) if g.uid != l.props.uid && g.name != p.name && !g.name.is_empty() => format!("{}: {}", g.name, p.name),
+        Some(g) if g.uid != l.props.uid && g.name != p.name && !g.name.is_empty() => format!("{}: {}", group_name(g), p.name),
         _ => p.name.clone(),
     }
 }
@@ -294,7 +345,7 @@ fn nice_step(ui: &ParamUi) -> f64 {
             let r = (slider_max - slider_min).abs();
             let s = if r <= 2.0 {
                 0.01
-            } else if r <= 20.0 {
+            } else if r <= 5.0 {
                 0.1
             } else if r <= 2000.0 {
                 1.0
@@ -315,20 +366,32 @@ fn suffix(ui: &ParamUi) -> &'static str {
     }
 }
 
-fn components(app: &EffectcraftApp, f: Focus) -> Option<(Vec<f64>, usize, ParamUi, String, String)> {
+fn components(app: &EffectcraftApp, f: Focus) -> Option<(Vec<f64>, usize, ParamUi, String)> {
     let l = app.session.active_comp()?.layer(LayerId(f.layer))?;
     let p = l.props.find(f.uid)?;
     let v = p.value_at(l.layer_time(app.session.time()));
     let n = dims(p, &v, l.is_3d());
-    (n > f.dim).then(|| (v.components(), n, p.ui.clone(), label(l, p), p.match_id.clone()))
+    (n > f.dim).then(|| (v.components(), n, p.ui.clone(), label(l, p)))
 }
 
-/// Set one number of a property from the components it had when the drag began. Scale keeps its
-/// proportions unless the link is off.
+/// Whether X and Y of a size keep their proportions; `None` for what is not a size. Scale and a
+/// circle do from the start.
+fn linked(app: &EffectcraftApp, layer: u64, uid: u64) -> Option<bool> {
+    let l = app.session.active_comp()?.layer(LayerId(layer))?;
+    let from_start = match l.props.find(uid)?.match_id.as_str() {
+        "scale" => true,
+        "size" => l.props.parent_of(uid)?.match_id == "ellipse",
+        _ => return None,
+    };
+    Some(with(|s| s.links.get(&uid).copied()).unwrap_or(from_start))
+}
+
+/// Set one number of a property from the components it had when the drag began. The others follow
+/// when the property keeps its proportions.
 fn put(app: &mut EffectcraftApp, f: Focus, base: &[f64], to: f64, merge: Option<&str>) {
-    let Some((_, n, _, _, id)) = components(app, f) else { return };
+    let Some((_, n, _, _)) = components(app, f) else { return };
     let mut v = base.to_vec();
-    let linked = id == "scale" && n > 1 && !with(|s| s.unlinked);
+    let linked = n > 1 && linked(app, f.layer, f.uid) == Some(true);
     let was = v.get(f.dim).copied().unwrap_or(0.0);
     for (i, x) in v.iter_mut().enumerate() {
         if i == f.dim {
@@ -351,7 +414,8 @@ struct RowData {
     here: bool,
     driven: bool,
     fixed: bool,
-    scale: bool,
+    /// X and Y of a size: whether they keep their proportions.
+    linked: Option<bool>,
 }
 
 fn row_data(app: &EffectcraftApp, layer: u64, uid: u64) -> Option<RowData> {
@@ -368,7 +432,7 @@ fn row_data(app: &EffectcraftApp, layer: u64, uid: u64) -> Option<RowData> {
         here: key_at(&p.keys, t).is_some(),
         driven: p.has_expression(),
         fixed: p.static_only,
-        scale: p.match_id == "scale",
+        linked: linked(app, layer, uid),
     })
 }
 
@@ -412,11 +476,10 @@ pub fn prop_row(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, uid: 
                 let text = format!("{}{}", fmt(comps.get(dim).copied().unwrap_or(0.0)), suffix(&d.ui));
                 number(app, ui, c, Focus { layer, uid, dim }, &text, u);
             }
-            if d.scale && d.n > 1 {
+            if let Some(on) = d.linked.filter(|_| d.n > 1) {
                 let c = Rect::from_min_size(pos2(right - 34.0 * u, r.min.y), vec2(36.0 * u, r.height()));
                 right -= 36.0 * u;
-                let on = !with(|s| s.unlinked);
-                let resp = kit::tap(app, ui, c, "mobile.prop.scaleLink", "Keep proportions");
+                let resp = kit::tap(app, ui, c, &format!("mobile.prop.{uid}.link"), "Keep proportions");
                 crate::mobile_icons::paint(
                     ui.painter(),
                     Rect::from_center_size(c.center(), vec2(17.0 * u, 17.0 * u)),
@@ -424,7 +487,7 @@ pub fn prop_row(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, uid: 
                     if on { t.accent } else { t.text_faint },
                 );
                 if resp.clicked() {
-                    with(|s| s.unlinked = on);
+                    with(|s| s.links.insert(uid, !on));
                 }
             }
         }
@@ -432,7 +495,7 @@ pub fn prop_row(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, uid: 
             let c3 = [c[0] as f32, c[1] as f32, c[2] as f32];
             let sw = Rect::from_min_size(pos2(right - 56.0 * u, cy - 15.0 * u), vec2(56.0 * u, 30.0 * u));
             right -= 62.0 * u;
-            let resp = kit::tap(app, ui, sw.expand(6.0 * u), &format!("mobile.prop.{uid}.color"), "Colour");
+            let resp = kit::tap(app, ui, sw.expand(6.0 * u), &format!("mobile.prop.{uid}.color"), "Color");
             ui.painter().rect_filled(sw, 8.0 * u, widgets::srgb32(c3));
             ui.painter().rect_stroke(sw, 8.0 * u, Stroke::new(1.5 * u, t.text_dim), StrokeKind::Inside);
             if resp.clicked() {
@@ -574,7 +637,7 @@ fn turn(app: &mut EffectcraftApp, ui: &Ui, resp: &egui::Response, f: Focus, u: f
         ui.scroll_with_delta(vec2(0.0, d.y));
         return;
     }
-    let Some((_, _, pui, _, _)) = components(app, f) else { return };
+    let Some((_, _, pui, _)) = components(app, f) else { return };
     let (base, far, session, rate) = with(|s| {
         s.dragged += d.x;
         (s.base.clone(), s.dragged, s.session, RATES[s.rate.min(2)])
@@ -583,9 +646,9 @@ fn turn(app: &mut EffectcraftApp, ui: &Ui, resp: &egui::Response, f: Focus, u: f
     let Some(was) = base.get(f.dim).copied() else { return };
     let steps = f64::from((far / (9.0 * u) * 4.0).round() / 4.0);
     let mut to = was + steps * step;
-    // Whole steps once the drag is past the first few, so round values are easy to hit.
+    // Whole numbers, so round values are easy to hit.
     if step >= 1.0 {
-        to = (to / step * 4.0).round() / 4.0 * step;
+        to = to.round();
     }
     put(app, f, &base, to, Some(&format!("m-value-{session}")));
 }
@@ -596,7 +659,7 @@ pub fn dial(app: &mut EffectcraftApp, ui: &mut Ui, r: Rect, u: f32) {
     ui.painter().rect_filled(r, 0.0, t.app_bg);
     ui.painter().line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, t.separator));
     let Some(f) = focus_or_default(app) else { return };
-    let Some((v, n, pui, name, _)) = components(app, f) else {
+    let Some((v, n, pui, name)) = components(app, f) else {
         ui.painter().text(r.center(), Align2::CENTER_CENTER, "Tap a number to turn it here", Tokens::ui(12.5), t.text_dim);
         return;
     };
@@ -676,7 +739,7 @@ fn collect(g: &PropGroup, three_d: bool, depth: usize, out: &mut Vec<(Option<Str
             Node::Prop(p) if shown(p, three_d) => out.push((None, p.uid)),
             Node::Group(s) => {
                 let at = out.len();
-                out.push((Some(s.name.clone()), s.uid));
+                out.push((Some(group_name(s)), s.uid));
                 collect(s, three_d, depth + 1, out);
                 if out.len() == at + 1 {
                     out.truncate(at);
@@ -779,7 +842,7 @@ fn collect_shape(g: &PropGroup, all: bool, depth: usize, out: &mut Vec<(Option<S
             continue;
         }
         let at = out.len();
-        out.push((Some(s.name.clone()), s.uid));
+        out.push((Some(group_name(s)), s.uid));
         collect_shape(s, all, depth + 1, out);
         if out.len() == at + 1 {
             out.truncate(at);
@@ -801,7 +864,7 @@ pub fn shape_rows(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, all
 // ------------------------------------------------------------------------------------------------
 
 fn ask_number(app: &EffectcraftApp, f: Focus) {
-    if let Some((v, _, _, name, _)) = components(app, f) {
+    if let Some((v, _, _, name)) = components(app, f) {
         let was = v.get(f.dim).copied().unwrap_or(0.0);
         with(|s| s.sheet = Some(Sheet::Pad { title: name, typed: String::new(), was, to: PadTo::Number(f) }));
     }
@@ -858,6 +921,9 @@ pub fn sheets(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, u: f3
         }
     }
     let Some(sheet) = with(|s| s.sheet.take()) else { return };
+    if !matches!(sheet, Sheet::Pad { .. }) {
+        with(|s| s.pad_at = None);
+    }
     let keep = match sheet {
         Sheet::Pad { title, typed, was, to } => pad(app, ctx, bounds, u, title, typed, was, to),
         Sheet::Color { title, hsv, first, cmd, session } => color(app, ctx, bounds, u, title, hsv, first, cmd, session),
@@ -869,6 +935,9 @@ pub fn sheets(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, u: f3
         // A choice may have opened the next sheet.
         if s.sheet.is_none() {
             s.sheet = keep;
+        }
+        if !matches!(s.sheet, Some(Sheet::Pad { .. })) {
+            s.pad_at = None;
         }
     });
 }
@@ -895,6 +964,8 @@ fn head(app: &mut EffectcraftApp, ui: &mut Ui, inner: Rect, title: &str, u: f32)
 fn pad(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, u: f32, title: String, mut typed: String, was: f64, to: PadTo) -> Option<Sheet> {
     let t = app.tokens;
     let (mut done, mut ok) = (false, false);
+    let now = ctx.input(|i| i.time);
+    let opened = with(|s| *s.pad_at.get_or_insert(now));
     let h = (380.0 * u).min(bounds.height());
     let out = kit::sheet(t, ctx, "m-pad", bounds, h, u, |ui, inner| {
         let (r, close) = head(app, ui, inner, &title, u);
@@ -929,7 +1000,7 @@ fn pad(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, u: f32, titl
                     ui.painter().text(c.center(), Align2::CENTER_CENTER, *k, Tokens::semibold(18.0), if main { kit::ON_ACCENT } else { t.text });
                 }
             }
-            if resp.clicked() {
+            if resp.clicked() && now - opened > 0.25 {
                 match *k {
                     "OK" => ok = true,
                     "⌫" => {
@@ -996,6 +1067,9 @@ fn color(
     let t = app.tokens;
     let mut close = false;
     let was = hsv;
+    if let Some(c) = with(|s| s.typed_color.take()) {
+        hsv = widgets::rgb_to_hsv(c);
+    }
     let wide = bounds.width() > bounds.height();
     let h = (if wide { 300.0 } else { 372.0 } * u).min(bounds.height());
     // Clear, so the result shows in the preview while choosing.
@@ -1062,13 +1136,15 @@ fn color(
         if kit::tap(app, ui, l, "mobile.color.before", "Before").clicked() {
             hsv = widgets::rgb_to_hsv(first);
         }
-        ui.painter().text(
-            pos2(two.max.x + 12.0 * u, two.center().y),
-            Align2::LEFT_CENTER,
-            format!("#{}", widgets::srgb_hex(widgets::hsv_to_rgb(hsv)).trim_start_matches('#')),
-            Tokens::mono(14.0),
-            t.text,
-        );
+        // The code can be typed.
+        let code = format!("#{}", widgets::srgb_hex(widgets::hsv_to_rgb(hsv)).trim_start_matches('#').to_uppercase());
+        let field = Rect::from_min_size(pos2(two.max.x + 8.0 * u, y), vec2(104.0 * u, 34.0 * u));
+        let resp = kit::tap(app, ui, field, "mobile.color.code", "Color code");
+        ui.painter().rect_filled(field, 8.0 * u, if resp.is_pointer_button_down_on() { t.pressed } else { t.hover });
+        ui.painter().text(field.center(), Align2::CENTER_CENTER, &code, Tokens::mono(14.0), t.text);
+        if resp.clicked() {
+            ask_text(app, "Color code", &code, Cmd::new(TYPED_COLOR, json!({"id": cmd.id, "params": cmd.params}), &cmd.field));
+        }
         let gap = 5.0 * u;
         let n = SWATCHES.len() as f32;
         let sw = ((r.width() - gap * (n - 1.0)) / n).min(40.0 * u);

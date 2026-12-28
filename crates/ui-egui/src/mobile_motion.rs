@@ -2,7 +2,7 @@
 //! moving, and plays the result. In and out are ordinary keyframes and loops are expressions, so
 //! everything a tap makes can be changed afterwards in Transform and Graph.
 
-use effectcraft_engine::project::LayerId;
+use effectcraft_engine::project::{Comp, Layer, LayerId};
 use effectcraft_engine::time::Tick;
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::{Value as Json, json};
@@ -17,6 +17,15 @@ pub enum Kind {
     In,
     Out,
     Loop,
+}
+
+/// A ready move that is on a layer, recognised by the keyframes or the expression it made.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    choice: Choice,
+    i: usize,
+    /// Its keyframes in layer time, track by track (none for a loop).
+    keys: Vec<(Track, Vec<f64>)>,
 }
 
 /// One keyframe of a ready move: when (0 to 1), how far from the layer's own look (x, y), and
@@ -116,7 +125,7 @@ const LOOPS: [(&str, Track, &str); 9] = [
 const SPEEDS: [(&str, f64, f64); 3] = [("Fast", 0.4, 1.0), ("Normal", 0.8, 2.0), ("Slow", 1.4, 4.0)];
 const STRENGTHS: [(&str, f64); 3] = [("Soft", 0.5), ("Normal", 1.0), ("Strong", 1.8)];
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Choice {
     kind: Kind,
     speed: usize,
@@ -212,6 +221,13 @@ pub fn body(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, u: f32) {
         path_by_finger(app, ui, w, u);
         return;
     }
+    // The move that is on the layer is marked, and its speed and strength can be changed.
+    let on = found(app, layer, c.kind);
+    if let Some(f) = &on {
+        c = f.choice;
+    }
+    let on = on.map(|f| f.i);
+    let shown = c;
     ui.add_space(6.0 * u);
     let (r, _) = ui.allocate_exact_size(vec2(w, 34.0 * u), Sense::hover());
     let r = r.shrink2(vec2(pad, 0.0));
@@ -239,7 +255,7 @@ pub fn body(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, u: f32) {
     let h = 78.0 * u;
     let t = app.tokens;
     let now = ctx.input(|i| i.time) as f32;
-    let mut hit = None;
+    let mut hit = if c != shown { on.map(Some) } else { None };
     let n = names.len() + 1;
     for row in 0..n.div_ceil(cols) {
         let (line, _) = ui.allocate_exact_size(vec2(w, h + gap), Sense::hover());
@@ -279,7 +295,12 @@ pub fn body(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, u: f32) {
                     figure(ui, stage, p, t.accent, u);
                 }
             }
-            widgets::text_fit(ui.painter(), pos2(r.center().x, r.max.y - 12.0 * u), Align2::CENTER_CENTER, name, Tokens::medium(11.5), cw - 6.0 * u, t.text);
+            let lit = i > 0 && on == i.checked_sub(1);
+            if lit {
+                ui.painter().rect_stroke(r, 10.0 * u, Stroke::new(2.0 * u, t.accent), StrokeKind::Inside);
+            }
+            let ink = if lit { t.accent } else { t.text };
+            widgets::text_fit(ui.painter(), pos2(r.center().x, r.max.y - 12.0 * u), Align2::CENTER_CENTER, name, Tokens::medium(11.5), cw - 6.0 * u, ink);
             if resp.clicked() {
                 hit = Some(i.checked_sub(1));
             }
@@ -372,7 +393,8 @@ fn label(kind: Kind, name: &str) -> String {
     }
 }
 
-/// Put move `i` on the layer (`None`: take it off again) as one undo step, then play it.
+/// Put move `i` on the layer (`None`: take it off again) as one undo step, then play it. When
+/// several layers are selected with it, they all get it.
 fn apply(app: &mut EffectcraftApp, ctx: &egui::Context, layer: u64, c: Choice, i: Option<usize>) {
     app.stop();
     ctx.data_mut(|d| d.remove::<Trying>(trying_key()));
@@ -382,25 +404,30 @@ fn apply(app: &mut EffectcraftApp, ctx: &egui::Context, layer: u64, c: Choice, i
         Kind::Out => label.starts_with("Motion out: "),
         Kind::Loop => label.starts_with("Motion: "),
     };
-    let last: Option<(u64, Kind)> = ctx.data(|d| d.get_temp(Id::unique("m-motion-last")));
-    if last == Some((layer, c.kind)) && app.session.history.undo.last().is_some_and(|(l, _)| ours(l)) {
+    let sel = &app.session.state.selected_layers;
+    let layers: Vec<u64> = if sel.contains(&LayerId(layer)) { sel.iter().map(|l| l.0).collect() } else { vec![layer] };
+    let last: Option<(Vec<u64>, Kind)> = ctx.data(|d| d.get_temp(Id::unique("m-motion-last")));
+    if last.is_some_and(|l| l == (layers.clone(), c.kind)) && app.session.history.undo.last().is_some_and(|(l, _)| ours(l)) {
         crate::mobile_props::exec(app, "edit.undo", json!({}));
     }
-    let Some(plan) = plan(app, layer, c, i) else { return };
+    let mut all: Option<Plan> = None;
+    for id in &layers {
+        let old = found(app, *id, c.kind);
+        let Some(p) = plan(app, *id, c, i, old) else { continue };
+        all = Some(match all.take() {
+            None => p,
+            Some(mut a) => {
+                a.steps.extend(p.steps);
+                Plan { steps: a.steps, from: a.from.min(p.from), to: a.to.max(p.to) }
+            }
+        });
+    }
+    let Some(plan) = all else { return };
     if !plan.steps.is_empty() {
-        let steps: Vec<Json> = plan.steps.into_iter().map(|(id, p)| json!({"command": id, "params": p})).collect();
-        let name = match (i, c.kind) {
-            (None, _) => "None",
-            (Some(i), Kind::Loop) => LOOPS.get(i).map_or("", |l| l.0),
-            (Some(i), _) => MOVES.get(i).map_or("", |m| m.name),
-        };
-        let was = app.session.time();
-        let done = crate::mobile_props::exec(app, "engine.batch", json!({"steps": steps, "label": label(c.kind, name)}));
-        app.session.set_time(was);
-        if !done {
+        if !batch(app, plan.steps, &label(c.kind, name_of(c.kind, i))) {
             return;
         }
-        ctx.data_mut(|d| d.insert_temp(Id::unique("m-motion-last"), (layer, c.kind)));
+        ctx.data_mut(|d| d.insert_temp(Id::unique("m-motion-last"), (layers, c.kind)));
     }
     if i.is_none() {
         return;
@@ -409,6 +436,41 @@ fn apply(app: &mut EffectcraftApp, ctx: &egui::Context, layer: u64, c: Choice, i
     ctx.data_mut(|d| d.insert_temp(trying_key(), Trying { back_to, until: plan.to }));
     app.session.set_time(plan.from);
     app.toggle_play(app.now);
+}
+
+fn name_of(kind: Kind, i: Option<usize>) -> &'static str {
+    match (i, kind) {
+        (None, _) => "None",
+        (Some(i), Kind::Loop) => LOOPS.get(i).map_or("", |l| l.0),
+        (Some(i), _) => MOVES.get(i).map_or("", |m| m.name),
+    }
+}
+
+/// Run `steps` as one undo step, without moving the playhead.
+fn batch(app: &mut EffectcraftApp, steps: Vec<(&'static str, Json)>, label: &str) -> bool {
+    let steps: Vec<Json> = steps.into_iter().map(|(id, p)| json!({"command": id, "params": p})).collect();
+    let was = app.session.time();
+    let done = crate::mobile_props::exec(app, "engine.batch", json!({"steps": steps, "label": label}));
+    app.session.set_time(was);
+    done
+}
+
+/// The moves in and out that are on `layers`, noted before their ends are changed.
+pub fn ends(app: &EffectcraftApp, layers: &[u64]) -> Vec<(u64, Found)> {
+    layers.iter().flat_map(|l| [Kind::In, Kind::Out].into_iter().filter_map(|k| found(app, *l, k).map(|f| (*l, f)))).collect()
+}
+
+/// After a trim: the moves noted by `ends` go to where their layers begin and end now.
+pub fn keep_ends(app: &mut EffectcraftApp, before: Vec<(u64, Found)>) {
+    for (layer, f) in before {
+        if found(app, layer, f.choice.kind).is_some_and(|n| n.i == f.i) {
+            continue;
+        }
+        let (c, i) = (f.choice, Some(f.i));
+        if let Some(p) = plan(app, layer, c, i, Some(f)) {
+            batch(app, p.steps, &label(c.kind, name_of(c.kind, i)));
+        }
+    }
 }
 
 /// Each frame: end the playing that a tap here started, where it began.
@@ -432,86 +494,38 @@ struct Plan {
     to: Tick,
 }
 
-fn plan(app: &mut EffectcraftApp, layer: u64, c: Choice, i: Option<usize>) -> Option<Plan> {
-    let comp = app.session.active_comp()?;
-    let l = comp.layer(LayerId(layer))?;
+/// Where a move in or out lies: its start in composition seconds, and its length. Never more
+/// than half of the layer.
+fn stretch(comp: &Comp, l: &Layer, c: Choice) -> Option<(f64, f64)> {
+    let (a, b) = (l.in_point.max(Tick::ZERO).seconds(), l.out_point.min(comp.duration).seconds());
+    let long = SPEEDS.get(c.speed)?.1.min((b - a) / 2.0).max(comp.frame_duration().seconds() * 2.0);
+    Some((if c.kind == Kind::In { a } else { b - long }, long))
+}
+
+fn in_layer(l: &Layer, comp_secs: f64) -> f64 {
+    l.layer_time(Tick::from_seconds_f64(comp_secs)).seconds()
+}
+
+/// The keyframes of a move in or out for this layer, track by track: layer time, value, eased.
+/// They end at the look the layer has at rest: where `old`, the move they replace, rests, or
+/// where they rest themselves. `None` when the layer lacks one of the properties.
+fn keys_of(comp: &Comp, l: &Layer, c: Choice, m: &Move, old: Option<&Found>) -> Option<Vec<(Track, Vec<(f64, Vec<f64>, bool)>)>> {
     let short = f64::from(comp.width.min(comp.height));
-    let (a, b) = (l.in_point.max(Tick::ZERO), l.out_point.min(comp.duration));
-    let (_, long, round) = SPEEDS.get(c.speed).copied()?;
     let (_, amount) = STRENGTHS.get(c.strength).copied()?;
-    let mut steps: Vec<(&'static str, Json)> = Vec::new();
-    let of = |track: Track| json!({"layer": layer, "path": track.path()});
-    let with = |mut p: Json, more: Json| {
-        if let (Some(p), Json::Object(m)) = (p.as_object_mut(), more) {
-            p.extend(m);
-        }
-        p
-    };
-    if l.props.prop(Track::Scale.path()).is_none() {
-        app.ui.status = "This layer has nothing to move".into();
-        return None;
-    }
-    if c.kind == Kind::Loop {
-        for track in Track::ALL {
-            if l.props.prop(track.path()).is_some_and(|p| p.expr.is_some()) {
-                steps.push(("prop.setExpression", with(of(track), json!({"expression": ""}))));
-            }
-        }
-        if let Some((_, track, text)) = i.and_then(|i| LOOPS.get(i)) {
-            let three = l.props.prop(track.path()).is_some_and(|p| p.value_at(Tick::ZERO).components().len() > 2);
-            let text = if three && *track == Track::Move { text.replace(" * A])", " * A, 0])") } else { (*text).to_string() };
-            let text = format!("P = {round}; A = {amount}; S = {short}; {text}");
-            steps.push(("prop.setExpression", with(of(*track), json!({"expression": text}))));
-        }
-        let from = app.session.time().clamp(a, b);
-        let end = from + Tick::from_seconds_f64((round * 2.0).min(5.0));
-        return Some(Plan { steps, from, to: end.min(b) });
-    }
-    // The move's stretch of the layer, never more than half of it.
-    let whole = (b - a).seconds();
-    let long = long.min(whole / 2.0).max(comp.frame_duration().seconds() * 2.0);
-    let start = if c.kind == Kind::In { a.seconds() } else { b.seconds() - long };
-    let in_layer = |comp_secs: f64| l.layer_time(Tick::from_seconds_f64(comp_secs)).seconds();
-    let resting = if c.kind == Kind::In { start + long } else { start };
-    let Some(i) = i else {
-        // Take the keyframes of this end off again; the value at rest stays.
-        let window = SPEEDS.iter().fold(0.0f64, |m, s| m.max(s.1)).min(whole / 2.0);
-        let (from, to) = if c.kind == Kind::In { (a.seconds(), a.seconds() + window) } else { (b.seconds() - window, b.seconds()) };
-        let (from, to) = (in_layer(from) - 1e-4, in_layer(to) + 1e-4);
-        for track in Track::ALL {
-            let Some(p) = l.props.prop(track.path()) else { continue };
-            let inside: Vec<f64> = p.keys.iter().map(|k| k.time.seconds()).filter(|t| (from..=to).contains(t)).collect();
-            if inside.is_empty() {
-                continue;
-            }
-            let rest = if c.kind == Kind::In { inside.last() } else { inside.first() }.copied().unwrap_or(0.0);
-            if inside.len() == p.keys.len() {
-                let value = p.value_at(Tick::from_seconds_f64(rest)).components();
-                steps.push(("prop.toggleAnimation", with(of(track), json!({"value": false}))));
-                steps.push(("prop.set", with(of(track), json!({"value": shape(value)}))));
-            } else {
-                let keys: Vec<Json> = inside.iter().filter(|t| **t != rest).map(|t| json!({"layer": layer, "prop": p.uid, "time": t})).collect();
-                if !keys.is_empty() {
-                    steps.push(("keys.select", json!({"keys": keys})));
-                    steps.push(("keys.delete", json!({})));
-                }
-            }
-        }
-        return Some(Plan { steps, from: a, to: a });
-    };
-    let m = MOVES.get(i)?;
+    let (start, long) = stretch(comp, l, c)?;
+    let frame = comp.frame_duration().seconds();
+    let resting = in_layer(l, if c.kind == Kind::In { start + long } else { start });
+    let mut out = Vec::new();
     for (track, keys) in m.tracks {
-        let Some(p) = l.props.prop(track.path()) else {
-            app.ui.status = "This layer's position has separate X and Y, so ready moves can't use it".into();
-            return None;
-        };
-        let base = p.value_at(l.layer_time(Tick::from_seconds_f64(resting))).components();
+        let p = l.props.prop(track.path())?;
+        let at = old.and_then(|f| f.rest(*track)).unwrap_or(resting);
+        let base = p.value_at(Tick::from_seconds_f64(at)).components();
         let rest = track.rest();
         let mut list: Vec<Key> = keys.to_vec();
         if c.kind == Kind::Out {
             list = list.iter().rev().map(|k| (1.0 - k.0, k.1, k.2, k.3)).collect();
         }
-        for k in &list {
+        let made = list.iter().map(|k| {
             // Strength stretches the distance from the resting look; what vanishes still vanishes.
             let grow = |v: f32, r: f32| {
                 let far = f64::from(v - r);
@@ -530,16 +544,161 @@ fn plan(app: &mut EffectcraftApp, layer: u64, c: Choice, i: Option<usize>) -> Op
                     (Track::Scale | Track::Fade, _) => v * x.max(0.0),
                 })
                 .collect();
-            let at = in_layer(start + long * f64::from(k.0));
-            steps.push(("prop.addKey", with(of(*track), json!({"time": at, "value": shape(value)}))));
-            if k.3 {
+            // On whole frames, where the engine puts them.
+            let at = ((start + long * f64::from(k.0)) / frame).round() * frame;
+            (in_layer(l, at), value, k.3)
+        });
+        out.push((*track, made.collect()));
+    }
+    Some(out)
+}
+
+/// The expression of loop `i`.
+fn loop_text(comp: &Comp, l: &Layer, c: Choice, i: usize) -> Option<(Track, String)> {
+    let (_, track, text) = LOOPS.get(i)?;
+    let (_, amount) = STRENGTHS.get(c.strength)?;
+    let (_, _, round) = SPEEDS.get(c.speed)?;
+    let three = l.props.prop(track.path())?.value_at(Tick::ZERO).components().len() > 2;
+    let text = if three && *track == Track::Move { text.replace(" * A])", " * A, 0])") } else { (*text).to_string() };
+    Some((*track, format!("P = {round}; A = {amount}; S = {}; {text}", comp.width.min(comp.height))))
+}
+
+/// Keyframe times count as the same within this many seconds.
+const NEAR: f64 = 0.004;
+
+impl Found {
+    /// When (in layer time) the layer is at rest with this move, on `track`.
+    fn rest(&self, track: Track) -> Option<f64> {
+        let times = &self.keys.iter().find(|k| k.0 == track)?.1;
+        if self.choice.kind == Kind::In { times.last() } else { times.first() }.copied()
+    }
+}
+
+/// The ready move that is on a layer now, if there is one.
+fn found(app: &EffectcraftApp, layer: u64, kind: Kind) -> Option<Found> {
+    let comp = app.session.active_comp()?;
+    let l = comp.layer(LayerId(layer))?;
+    let mut best: Option<(usize, Found)> = None;
+    for (speed, strength) in [1, 0, 2].into_iter().flat_map(|a| [1, 0, 2].into_iter().map(move |b| (a, b))) {
+        let choice = Choice { kind, speed, strength };
+        if kind == Kind::Loop {
+            let at = |i: &usize| {
+                loop_text(comp, l, choice, *i)
+                    .is_some_and(|(track, text)| l.props.prop(track.path()).and_then(|p| p.expr.as_ref()).is_some_and(|e| e.text == text))
+            };
+            if let Some(i) = (0..LOOPS.len()).find(at) {
+                return Some(Found { choice, i, keys: Vec::new() });
+            }
+            continue;
+        }
+        for (i, m) in MOVES.iter().enumerate() {
+            if !m.tracks.iter().all(|t| l.props.prop(t.0.path()).is_some_and(|p| p.keys.len() >= t.1.len())) {
+                continue;
+            }
+            let Some(keys) = keys_of(comp, l, choice, m, None) else { continue };
+            let is_there = |track: Track, at: f64, v: &[f64]| {
+                l.props.prop(track.path()).is_some_and(|p| {
+                    p.keys
+                        .iter()
+                        .any(|k| (k.time.seconds() - at).abs() < NEAR && k.value.components().iter().zip(v).all(|(a, b)| (a - b).abs() < 0.02 + b.abs() * 1e-4))
+                })
+            };
+            if !keys.iter().all(|(track, list)| list.iter().all(|(at, v, _)| is_there(*track, *at, v))) {
+                continue;
+            }
+            // A slide also fades: the move that explains the most keyframes is the one.
+            let n = keys.iter().map(|k| k.1.len()).sum();
+            if best.as_ref().is_none_or(|b| n > b.0) {
+                let keys = keys.into_iter().map(|(t, list)| (t, list.into_iter().map(|k| k.0).collect())).collect();
+                best = Some((n, Found { choice, i, keys }));
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// The steps that take keyframes at `times` off again; the value at rest stays.
+fn take_off(l: &Layer, kind: Kind, track: Track, times: &[f64], steps: &mut Vec<(&'static str, Json)>) {
+    let Some(p) = l.props.prop(track.path()) else { return };
+    let mine = |t: f64| times.iter().any(|m| (m - t).abs() < NEAR);
+    let inside: Vec<&effectcraft_engine::project::Keyframe> = p.keys.iter().filter(|k| mine(k.time.seconds())).collect();
+    let Some(rest) = (if kind == Kind::In { inside.last() } else { inside.first() }) else { return };
+    if inside.len() == p.keys.len() {
+        steps.push(("prop.toggleAnimation", json!({"layer": l.id.0, "path": track.path(), "value": false})));
+        steps.push(("prop.set", json!({"layer": l.id.0, "path": track.path(), "value": shape(rest.value.components())})));
+        return;
+    }
+    // The resting keyframe is needed only when the ones left over say something else.
+    let mut others = p.keys.iter().filter(|k| !mine(k.time.seconds()));
+    let next = if kind == Kind::In { others.find(|k| k.time > rest.time) } else { others.rfind(|k| k.time < rest.time) };
+    let spare = next.is_some_and(|n| n.value == rest.value);
+    let gone = inside.iter().filter(|k| spare || k.time != rest.time);
+    let keys: Vec<Json> = gone.map(|k| json!({"layer": l.id.0, "prop": p.uid, "time": k.time.seconds()})).collect();
+    if !keys.is_empty() {
+        steps.push(("keys.select", json!({"keys": keys})));
+        steps.push(("keys.delete", json!({})));
+    }
+}
+
+/// What to do to put move `i` on a layer in place of `old`, the ready move it has now.
+fn plan(app: &mut EffectcraftApp, layer: u64, c: Choice, i: Option<usize>, old: Option<Found>) -> Option<Plan> {
+    let comp = app.session.active_comp()?;
+    let l = comp.layer(LayerId(layer))?;
+    let (a, b) = (l.in_point.max(Tick::ZERO), l.out_point.min(comp.duration));
+    let mut steps: Vec<(&'static str, Json)> = Vec::new();
+    if l.props.prop(Track::Scale.path()).is_none() {
+        app.ui.status = "This layer has nothing to move".into();
+        return None;
+    }
+    if c.kind == Kind::Loop {
+        for track in Track::ALL {
+            if l.props.prop(track.path()).is_some_and(|p| p.expr.is_some()) {
+                steps.push(("prop.setExpression", json!({"layer": layer, "path": track.path(), "expression": ""})));
+            }
+        }
+        if let Some((track, text)) = i.and_then(|i| loop_text(comp, l, c, i)) {
+            steps.push(("prop.setExpression", json!({"layer": layer, "path": track.path(), "expression": text})));
+        }
+        let from = app.session.time().clamp(a, b);
+        let end = from + Tick::from_seconds_f64((SPEEDS.get(c.speed)?.2 * 2.0).min(5.0));
+        return Some(Plan { steps, from, to: end.min(b) });
+    }
+    if let Some(f) = &old {
+        for (track, times) in &f.keys {
+            take_off(l, c.kind, *track, times, &mut steps);
+        }
+    }
+    let Some(i) = i else {
+        if old.is_none() {
+            // Not one of ours as it stands: whatever moves at this end of the layer.
+            let window = SPEEDS.iter().fold(0.0f64, |m, s| m.max(s.1)).min((b - a).seconds() / 2.0);
+            let (from, to) = if c.kind == Kind::In { (a.seconds(), a.seconds() + window) } else { (b.seconds() - window, b.seconds()) };
+            let (from, to) = (in_layer(l, from) - NEAR, in_layer(l, to) + NEAR);
+            for track in Track::ALL {
+                let Some(p) = l.props.prop(track.path()) else { continue };
+                let inside: Vec<f64> = p.keys.iter().map(|k| k.time.seconds()).filter(|t| (from..=to).contains(t)).collect();
+                take_off(l, c.kind, track, &inside, &mut steps);
+            }
+        }
+        return Some(Plan { steps, from: a, to: a });
+    };
+    let Some(keys) = keys_of(comp, l, c, MOVES.get(i)?, old.as_ref()) else {
+        app.ui.status = "This layer's position has separate X and Y, so ready moves can't use it".into();
+        return None;
+    };
+    for (track, list) in keys {
+        let influence = if list.len() == 2 { 75.0 } else { 40.0 };
+        for (at, value, eased) in list {
+            steps.push(("prop.addKey", json!({"layer": layer, "path": track.path(), "time": at, "value": shape(value)})));
+            if eased {
                 for side in ["in", "out"] {
-                    let influence = if list.len() == 2 { 75.0 } else { 40.0 };
-                    steps.push(("keys.setEase", with(of(*track), json!({"time": at, "side": side, "speed": 0.0, "influence": influence}))));
+                    let p = json!({"layer": layer, "path": track.path(), "time": at, "side": side, "speed": 0.0, "influence": influence});
+                    steps.push(("keys.setEase", p));
                 }
             }
         }
     }
+    let (start, long) = stretch(comp, l, c)?;
     let frame = comp.frame_duration();
     let from = Tick::from_seconds_f64((start - 0.25).max(a.seconds()));
     let to = Tick::from_seconds_f64(start + long + 0.4).min(b - frame).max(from + frame);

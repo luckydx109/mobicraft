@@ -122,7 +122,7 @@ pub fn body(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, u: f32) {
         }
     }
 
-    kit::heading(app, ui, w, "Checking colours and speed", u);
+    kit::heading(app, ui, w, "Checking colors and speed", u);
     let vo = app.session.state.viewer.clone();
     if field_row(app, ui, w, "view.channel", "Channel", vo.channel.label(), u) {
         let all = Channel::ALL.iter().map(|c| (c.label().to_string(), json!(c.id()))).collect();

@@ -56,7 +56,7 @@ impl Panel {
             Panel::AddEffect => "Add an effect",
             Panel::Text => "Text",
             Panel::Shape => "Shape",
-            Panel::Color => "Colour",
+            Panel::Color => "Color",
             Panel::Blend => "Blend",
             Panel::Mask => "Masks",
             Panel::Graph => "Graph",
@@ -181,7 +181,7 @@ fn items(app: &EffectcraftApp, ctx: &egui::Context) -> Vec<Option<Dock>> {
             Some(Dock { id: "media", label: "Media", icon: Icon::Image, act: Do::Go(Go::Media) }),
             cmd("text", "Text", Icon::Type, "layer.newText", json!({})),
             cmd("shape", "Shape", Icon::Shape, "layer.newShape", json!({"kind": "rect"})),
-            cmd("solid", "Colour", Icon::Solid, "layer.newSolid", json!({"color": "#3f7fd9"})),
+            cmd("solid", "Color", Icon::Solid, "layer.newSolid", json!({"color": "#3f7fd9"})),
             None,
             Some(Dock { id: "project", label: "Project", icon: Icon::Folder, act: Do::Go(Go::Open(Panel::Files)) }),
             Some(Dock { id: "comp", label: "Size", icon: Icon::Size, act: Do::Go(Go::CompSettings) }),
@@ -198,7 +198,7 @@ fn items(app: &EffectcraftApp, ctx: &egui::Context) -> Vec<Option<Dock>> {
     match &l.source {
         LayerSource::Text => v.push(open("text", "Text", Icon::Type, Panel::Text)),
         LayerSource::Shape => v.push(open("shape", "Shape", Icon::Shape, Panel::Shape)),
-        LayerSource::Solid { .. } if !l.switches.adjustment => v.push(open("color", "Colour", Icon::Solid, Panel::Color)),
+        LayerSource::Solid { .. } if !l.switches.adjustment => v.push(open("color", "Color", Icon::Solid, Panel::Color)),
         LayerSource::Camera => v.push(open("camera", "Camera", Icon::Camera, Panel::Camera)),
         LayerSource::Light { .. } => v.push(open("camera", "Light", Icon::Light, Panel::Camera)),
         LayerSource::Comp { .. } => v.push(cmd("open", "Open", Icon::Comp, "comp.open", json!({"comp": Json::Null}))),
@@ -358,9 +358,13 @@ pub fn dock(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, upright: bool, no
             }
         }
         Some(Do::Run(id, p)) => {
+            // A trimmed layer still comes and goes the way it did.
+            let layers: Vec<u64> = app.session.state.selected_layers.iter().map(|l| l.0).collect();
+            let ends = if id == "layer.timing" { crate::mobile_motion::ends(app, &layers) } else { Vec::new() };
             if exec(app, id, p) && id == "layer.precompose" {
                 tl::set_many(&ctx, false);
             }
+            crate::mobile_motion::keep_ends(app, ends);
         }
         None => {}
     }
@@ -633,7 +637,7 @@ fn add(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, u: f32) -> Option<Go> {
         ("Star", Icon::Star),
         ("Polygon", Icon::Polygon),
         ("Draw a path", Icon::Pen),
-        ("Colour", Icon::Solid),
+        ("Color", Icon::Solid),
         ("Adjustment", Icon::Adjustment),
         ("Null", Icon::Null),
         ("Camera", Icon::Camera),
@@ -698,10 +702,10 @@ fn transform(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, u: f32) 
         ("Fit", "fit"),
         ("Fill width", "fitWidth"),
         ("Fill height", "fitHeight"),
-        ("Centre", "center"),
+        ("Center", "center"),
         ("Flip sideways", "flipH"),
         ("Flip upright", "flipV"),
-        ("Centre anchor", ""),
+        ("Center anchor", ""),
         ("Reset", "reset"),
     ];
     let all: Vec<_> = ops.iter().map(|o| (o.0, None, false)).collect();
@@ -950,7 +954,7 @@ fn text(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, u: f32) -> Op
     use effectcraft_engine::keyframe::Justify;
     let cells = [
         ("Left", None, d.justify == Justify::Left),
-        ("Centre", None, d.justify == Justify::Center),
+        ("Center", None, d.justify == Justify::Center),
         ("Right", None, d.justify == Justify::Right),
         ("Bold", None, d.faux_bold),
         ("Italic", None, d.faux_italic),
@@ -1048,9 +1052,9 @@ fn solid(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, u: f32) -> O
     });
     match c {
         Some(c) => {
-            color_row(app, ui, w, "solid.color", "Colour", c, None, Cmd::new("layer.settings", json!({"layer": layer, "affectAll": false}), "color"), u);
+            color_row(app, ui, w, "solid.color", "Color", c, None, Cmd::new("layer.settings", json!({"layer": layer, "affectAll": false}), "color"), u);
         }
-        None => note(app, ui, w, "This layer has no colour of its own.", u),
+        None => note(app, ui, w, "This layer has no color of its own.", u),
     }
     None
 }
@@ -1267,7 +1271,7 @@ fn styles(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, u: f32) -> 
         ("Inner glow", "layer.style.innerGlow"),
         ("Bevel", "layer.style.bevelEmboss"),
         ("Satin", "layer.style.satin"),
-        ("Colour", "layer.style.colorOverlay"),
+        ("Color", "layer.style.colorOverlay"),
         ("Gradient", "layer.style.gradientOverlay"),
         ("Outline", "layer.style.stroke"),
     ];

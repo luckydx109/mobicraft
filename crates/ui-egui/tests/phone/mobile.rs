@@ -367,6 +367,7 @@ fn numbers_change_on_the_dial_by_dragging_and_on_the_keypad() {
     assert!(s[0] < 100.0 && (s[0] - s[1]).abs() < 1e-6, "{s:?}");
     // A tap puts it on the dial, a second tap types.
     tap(&mut h, &id);
+    h.run_steps(20);
     for k in ["5", "0", "OK"] {
         tap(&mut h, &format!("mobile.pad.{k}"));
     }
@@ -419,8 +420,18 @@ fn colours_masks_blending_and_parents() {
     let n = h.state().session.history.undo.len();
     drag(&mut h, sv.center(), sv.right_top() + vec2(-20.0, 20.0));
     assert!(h.state().session.history.undo.len() > n, "the colour changes while choosing");
-    tap(&mut h, "mobile.sheet.close");
-    assert!(find(&h, "mobile.color.sv").is_none());
+    // Its code can be typed.
+    tap(&mut h, "mobile.color.code");
+    let field = find(&h, "mobile.text.field").unwrap();
+    tap_at(&mut h, field.center());
+    h.event(Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+    h.event(Event::Text("ff8000".into()));
+    h.run_steps(2);
+    let effectcraft_engine::project::LayerSource::Solid { item } = layer(&h, "Back").source else { panic!("a solid") };
+    let effectcraft_engine::project::ItemKind::Solid(solid) = &h.state().session.project.item(item).unwrap().kind else { panic!("a solid") };
+    assert!((solid.color[0] - 1.0).abs() < 0.01 && solid.color[2] < 0.01, "{:?}", solid.color);
+    tap(&mut h, "mobile.text.done");
+    assert!(find(&h, "mobile.color.sv").is_none() && find(&h, "mobile.text.field").is_none());
 }
 
 #[test]
@@ -699,6 +710,55 @@ fn random_taps_and_drags_never_crash() {
             assert!(!h.state().ui.status.to_lowercase().contains("panic"), "step {step}: {}", h.state().ui.status);
         }
     }
+}
+
+/// The keyframe times of a property, in seconds.
+fn times(h: &H, name: &str, path: &str) -> Vec<f64> {
+    layer(h, name).props.prop(path).unwrap().keys.iter().map(|k| k.time.seconds()).collect()
+}
+
+#[test]
+fn a_ready_move_can_be_changed_and_stays_at_the_layers_ends() {
+    let mut h = upright();
+    select(&mut h, "Star");
+    dock(&mut h, "motion");
+    let (scale, position, opacity) = ("transform/scale", "transform/position", "transform/opacity");
+    let near = |a: Option<&f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 0.02);
+    // Pop, then slower, with other work in between: the same move, longer.
+    tap(&mut h, "mobile.motion.5");
+    let quick = times(&h, "Star", scale);
+    let id = layer(&h, "Star").id.0;
+    h.state_mut().session.execute("prop.set", json!({"layer": id, "path": "transform/rotation", "value": 10.0})).unwrap();
+    h.run_steps(2);
+    tap(&mut h, "mobile.motion.speed.2");
+    let slow = times(&h, "Star", scale);
+    assert_eq!(slow.len(), quick.len(), "{quick:?} {slow:?}");
+    assert!(slow.last() > quick.last());
+    let rest = layer(&h, "Star").props.prop(scale).unwrap().keys.last().unwrap().value.components();
+    assert_eq!(&rest[..2], [100.0, 100.0], "it still ends at the layer's own size");
+    // Another move takes its place.
+    tap(&mut h, "mobile.motion.1");
+    assert!(times(&h, "Star", scale).is_empty());
+    assert!(!times(&h, "Star", position).is_empty());
+    // Out, then a shorter layer: the way out goes along, the way in stays.
+    let way_in = times(&h, "Star", opacity);
+    tap(&mut h, "mobile.motion.kind.1");
+    tap(&mut h, "mobile.motion.0");
+    assert!(near(times(&h, "Star", opacity).last(), 8.0));
+    h.state_mut().stop();
+    h.state_mut().session.execute("time.set", json!({"time": 5.0})).unwrap();
+    h.run_steps(3);
+    dock(&mut h, "trimOut");
+    let end = layer(&h, "Star").out_point.seconds();
+    let now = times(&h, "Star", opacity);
+    assert!(end < 5.2 && near(now.last(), end), "{end} {now:?}");
+    assert_eq!(now[..way_in.len()], way_in[..]);
+    assert_eq!(now.len(), way_in.len() + 2, "none are left where the layer ended before: {now:?}");
+    tap(&mut h, "mobile.panel.back");
+    let grip = find(&h, &format!("mobile.layer.{id}.trimOut")).or_else(|| find(&h, &format!("mobile.layer.trimOut.{id}"))).unwrap().center();
+    drag(&mut h, grip, grip - vec2(40.0, 0.0));
+    let shorter = layer(&h, "Star").out_point.seconds();
+    assert!(shorter < end && near(times(&h, "Star", opacity).last(), shorter), "{shorter} {:?}", times(&h, "Star", opacity));
 }
 
 #[test]

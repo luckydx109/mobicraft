@@ -304,7 +304,7 @@ fn background_row(app: &mut EffectcraftApp, ui: &mut Ui, pen: &mut Pen, f: &mut 
             ui,
             cr,
             &if last { "mobile.comp.background".to_string() } else { format!("mobile.comp.bg.{i}") },
-            if last { "Other colour" } else { "Background" },
+            if last { "Other color" } else { "Background" },
         );
         ui.painter().rect_filled(cr, 10.0 * u, if last && !own { t.hover } else { widgets::srgb32(c) });
         ui.painter().rect_stroke(cr, 10.0 * u, Stroke::new(1.0, t.separator), StrokeKind::Inside);
@@ -410,7 +410,13 @@ fn finish(app: &mut EffectcraftApp, what: For, f: &Form) -> Option<bool> {
         For::Edit => run(app, "comp.settings", f.params()),
     };
     match done {
-        Ok(()) => Some(true),
+        Ok(()) => {
+            if what == For::NewProject {
+                // Undo can't take the first composition away again.
+                app.session.history.clear();
+            }
+            Some(true)
+        }
         Err(e) => {
             app.ui.status = format!("Not possible: {e}");
             None

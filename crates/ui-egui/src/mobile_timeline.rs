@@ -77,6 +77,8 @@ struct Tl {
     pressed_at: f64,
     /// Tapping names adds and removes layers from the selection.
     many: bool,
+    /// The ready moves of the layer being trimmed: they go to its new ends when the finger lifts.
+    ends: Vec<(u64, crate::mobile_motion::Found)>,
 }
 
 fn key() -> Id {
@@ -480,6 +482,9 @@ fn gestures(app: &mut EffectcraftApp, ctx: &egui::Context, st: &mut Tl, resp: &e
         && let (Some(a), Some(b)) = (press, at)
     {
         st.drag = Some(start_drag(app, st, comp, list, a, b - a, line_at(a), lane_x, g, now, &secs_at));
+        if let Some(Drag::TrimIn { layer, .. } | Drag::TrimOut { layer, .. }) = st.drag {
+            st.ends = crate::mobile_motion::ends(app, &[layer]);
+        }
     }
 
     let merge = format!("m-timeline-{}", st.gesture);
@@ -548,6 +553,9 @@ fn gestures(app: &mut EffectcraftApp, ctx: &egui::Context, st: &mut Tl, resp: &e
         }
     }
 
+    if !down && !st.ends.is_empty() {
+        crate::mobile_motion::keep_ends(app, std::mem::take(&mut st.ends));
+    }
     if !down
         && let Some(drag) = st.drag.take()
         && let Drag::Order { layer, to, moved } = drag
