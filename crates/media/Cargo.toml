@@ -34,3 +34,7 @@ rayon = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# The phone's video chip (`src/android_codec.rs`). Already in Cargo.lock through android-activity.
+ndk = { version = "0.9", default-features = false, features = ["media"] }

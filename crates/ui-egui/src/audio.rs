@@ -267,9 +267,9 @@ impl AudioPlayback {
     pub fn stop(&mut self) {
         self.device.stop();
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        // Not joined: it may be reading a movie's sound for the first time, and pausing would hang
+        // until that is done. It ends by itself after the block it is at.
+        drop(self.thread.take());
     }
 }
 

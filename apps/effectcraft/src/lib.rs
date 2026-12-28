@@ -101,22 +101,8 @@ pub fn create_app(cc: &eframe::CreationContext<'_>) -> MobileApp {
         session.config = Some(std::sync::Arc::new(effectcraft_engine::config::DirConfig::new(dir.join("settings"))));
     }
     session.load_settings();
-    // First start. Android gives apps no home folder, so the PC defaults would point nowhere.
-    if let Some(dir) = storage_access::data_dir().filter(|_| session.prefs.disk.disk_cache_folder.trim().is_empty()) {
-        let cache = |name: &str| dir.join("cache").join(name).to_string_lossy().into_owned();
-        let disk = &mut session.prefs.disk;
-        disk.disk_cache_folder = cache("frames");
-        disk.media_cache_folder = cache("media");
-        disk.conformed_media_folder = cache("audio");
-        disk.disk_cache_max_gb = 1;
-        // A phone shares its memory: with the PC's cache sizes Android would end the app.
-        let memory = &mut session.prefs.memory;
-        memory.ram_reserved_gb = 2;
-        memory.layer_cache_mb = 256;
-        memory.media_cache_mb = 256;
-        memory.preview_cache_mb = 512;
-        session.prefs_changed();
-        session.save_prefs();
+    if let Some(dir) = storage_access::data_dir() {
+        phone_defaults(&mut session, &dir);
     }
 
     let mut app = EffectcraftApp::new(session);
@@ -143,6 +129,47 @@ pub fn create_app(cc: &eframe::CreationContext<'_>) -> MobileApp {
     // The touch shell sizes everything in dp, so egui's native pixels-per-point is kept (1 point =
     // 1 dp); Settings > Appearance > UI Scale still applies.
     MobileApp { app, launch: launch_guard::Launch::begin(None, false), drawn: false }
+}
+
+/// Settings that suit a phone, applied once: at the first start, and again by the first start
+/// after an update that brought new ones. What the user changes afterwards stays.
+fn phone_defaults(session: &mut effectcraft_engine::Session, dir: &std::path::Path) {
+    /// 2: one preview file per project (0.1.2).
+    const VERSION: &str = "2";
+    let marker = dir.join("settings").join("phone-defaults");
+    if std::fs::read_to_string(&marker).is_ok_and(|v| v.trim() == VERSION) {
+        return;
+    }
+    let cache = |name: &str| dir.join("cache").join(name).to_string_lossy().into_owned();
+    let disk = &mut session.prefs.disk;
+    // Android gives apps no home folder, so the PC defaults would point nowhere.
+    if disk.disk_cache_folder.trim().is_empty() {
+        disk.media_cache_folder = cache("media");
+        disk.conformed_media_folder = cache("audio");
+        // A phone shares its memory: with the PC's cache sizes Android would end the app.
+        let memory = &mut session.prefs.memory;
+        memory.ram_reserved_gb = 2;
+        memory.layer_cache_mb = 256;
+        memory.media_cache_mb = 256;
+        memory.preview_cache_mb = 512;
+    }
+    // The PC's disk cache keeps a file for every frame of every edit. Here each project has one
+    // preview file instead (`effectcraft_ui_egui::frame_file`), filled while the app is idle.
+    disk.disk_cache_folder = cache("frames");
+    disk.disk_cache_max_gb = 1;
+    disk.disk_cache_enabled = false;
+    session.prefs.previews.cache_frames_when_idle = true;
+    session.prefs_changed();
+    session.save_prefs();
+    let old = dir.join("cache").join("frames");
+    if old.is_dir()
+        && let Err(e) = std::fs::remove_dir_all(&old)
+    {
+        log::warn!("old frame cache: {e}");
+    }
+    if let Err(e) = marker.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&marker, VERSION)) {
+        log::warn!("{}: {e}", marker.display());
+    }
 }
 
 /// The one graphics backend to open the window with: Vulkan when the phone has a driver wgpu can
@@ -173,6 +200,7 @@ pub fn android_main(app: android_activity::AndroidApp) {
     let alive = app.clone();
     android_logger::init_once(android_logger::Config::default().with_tag("Mobicraft").with_max_level(log::LevelFilter::Info));
     effectcraft_engine::logging::install_panic_hook();
+    effectcraft_host::use_video_chip();
     log::info!("Mobicraft: starting");
     effectcraft_engine::text::fonts::scan_system_in_background();
 

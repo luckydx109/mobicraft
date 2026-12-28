@@ -80,6 +80,12 @@ impl Exporter for FileExporter {
     }
 }
 
+/// Decode movies with the phone's video chip from now on, where it can.
+#[cfg(target_os = "android")]
+pub fn use_video_chip() {
+    effectcraft_media::android_codec::register();
+}
+
 /// A new session with media, import, expressions, scripting and export enabled.
 pub fn session() -> Session {
     Session {
@@ -313,6 +319,32 @@ mod tests {
         assert!(got[0].1.starts_with(b"GIF89a"));
         assert!(got[1].1.starts_with(b"\x89PNG"));
         assert!(!std::path::Path::new(dir).exists());
+    }
+
+    /// The export pages list `formats()`: each of them must really write a file in this build.
+    #[test]
+    fn every_offered_format_exports() {
+        use effectcraft_engine::project::render_queue::RenderStatus;
+        use std::sync::{Arc, Mutex};
+        let got: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let g = got.clone();
+        let mut s = super::session();
+        s.exporter = Some(Arc::new(super::FileExporter { sink: Some(Arc::new(move |_: &str, d: Vec<u8>| g.lock().unwrap().push(d.len()))) }));
+        let formats = s.exporter.as_ref().unwrap().formats();
+        assert!(!formats.is_empty());
+        s.execute("file.openDemoProject", json!({})).unwrap();
+        for f in formats {
+            got.lock().unwrap().clear();
+            let name =
+                if f.is_sequence() { format!("/no-such-dir-formats/a_[##].{}", f.extension()) } else { format!("/no-such-dir-formats/a.{}", f.extension()) };
+            s.execute("renderQueue.add", json!({"format": format!("{f:?}").trim_end_matches("Sequence"), "output": name, "resolution": 0.0625, "timeSpan": "custom", "start": 0.0, "end": 0.1}))
+                .unwrap();
+            s.execute("renderQueue.render", json!({"wait": true})).unwrap();
+            s.poll_render();
+            let item = s.project.render_queue.last().unwrap();
+            assert!(matches!(item.status, RenderStatus::Done), "{}: {:?}", f.label(), item.status);
+            assert!(got.lock().unwrap().iter().any(|n| *n > 0), "{}: nothing written", f.label());
+        }
     }
 
     #[test]

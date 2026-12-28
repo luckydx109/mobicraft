@@ -12,6 +12,10 @@ fn tmp(name: &str) -> String {
 
 #[test]
 fn a_webm_at_30_fps_reports_every_frame() {
+    // Without `effectcraft-export/extra-codecs` there is no VP9 encoder to write the file with.
+    if !effectcraft_export::available_formats().contains(&effectcraft_project::render_queue::OutputFormat::WebM) {
+        return;
+    }
     for n in [1u32, 4] {
         let mut s = effectcraft_host::session();
         let out = tmp(&format!("frames-{n}.webm"));
