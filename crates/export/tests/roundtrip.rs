@@ -523,6 +523,7 @@ fn movies_carry_resampled_footage_audio() {
 }
 
 #[test]
+#[cfg(feature = "extra-codecs")] // the VP9 encoder
 fn webm_vp9_opus_roundtrip() {
     let d = out_dir("webm");
     let wav = d.join("tone.wav");
@@ -547,6 +548,7 @@ fn webm_vp9_opus_roundtrip() {
 }
 
 #[test]
+#[cfg(feature = "extra-codecs")]
 fn webm_with_alpha() {
     let d = out_dir("webm-alpha");
     let (p, cid) = project(None);
