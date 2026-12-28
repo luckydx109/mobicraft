@@ -113,7 +113,7 @@ pub fn parse_freebsd_sysctl(text: &str) -> Option<SysMemory> {
 
 /// Total and available physical memory, when the system reports them.
 pub fn memory() -> Option<SysMemory> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         return parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?);
     }
@@ -141,7 +141,7 @@ pub fn memory() -> Option<SysMemory> {
 
 /// CPU model name.
 pub fn cpu_name() -> Option<String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let t = std::fs::read_to_string("/proc/cpuinfo").ok()?;
         return t.lines().find(|l| l.starts_with("model name")).and_then(|l| l.split(':').nth(1)).map(|s| s.trim().to_string());
@@ -168,7 +168,7 @@ pub fn os_version() -> String {
     if let Some(v) = run("sw_vers", &["-productVersion"]) {
         return format!("macOS {}", v.trim());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Ok(t) = std::fs::read_to_string("/etc/os-release")
         && let Some(n) = t.lines().find_map(|l| l.strip_prefix("PRETTY_NAME="))
     {
