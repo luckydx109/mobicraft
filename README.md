@@ -3,11 +3,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/luckydx109/mobicraft/releases/latest/download/Mobicraft.apk"><img src="https://img.shields.io/badge/Download_APK-Android_8%2B-FF8D63?style=for-the-badge&logo=android&logoColor=white&labelColor=151617" alt="Download the APK for Android 8 or newer" height="46"></a>
+  <a href="https://github.com/luckydx109/mobicraft/raw/main/download/Mobicraft.apk"><img src="https://img.shields.io/badge/Download_APK-29_MB-FF8D63?style=for-the-badge&logo=android&logoColor=white&labelColor=151617" alt="Download the APK for Android 8 or newer" height="46"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/luckydx109/mobicraft/releases">All releases</a> ·
+  <b>Version 0.1.1</b> ·
   <a href="#install">Install</a> ·
   <a href="#features">Features</a> ·
   <a href="#build-from-source">Build</a> ·
@@ -36,7 +36,7 @@ device.
 
 ## Install
 
-1. [Download the APK](https://github.com/luckydx109/mobicraft/releases/latest/download/Mobicraft.apk) on your phone.
+1. [Download the APK](https://github.com/luckydx109/mobicraft/raw/main/download/Mobicraft.apk) on your phone.
 2. Open the file. If Android asks, allow your browser or file manager to install apps.
 3. Open **Mobicraft** and tap **New Project**.
 
