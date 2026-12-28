@@ -1,4 +1,4 @@
-# EffectCraft Mobile: synced to the PC version (v0.14.0)
+# Mobicraft: synced to the PC version (v0.14.0)
 
 The engine and every PC crate are the PC version's code, copied as it is. The phone parts were put
 back on top of it. Search the code for `MOBILE-HOOK` and `crate::mobile::active()` to see where the
@@ -47,9 +47,14 @@ quickly. A full `--release` build is still possible.
 Run `build_desktop_android.ps1` (PowerShell) in this folder. It needs: Rust 1.95 or newer
 (`rustup update stable`), git and internet for the first build (some crates come from GitHub), the
 Android NDK 28 / SDK build-tools 35 / platform 36 at the paths at the top of the script, and a JDK
-(Android Studio's `jbr`). The APK is written next to the script as `EffectCraft-Mobile.apk`.
+(Android Studio's `jbr`). The APK is written next to the script. On Linux use `packaging/android/build-apk.sh`.
 
 ## Update log
+* 2026-12-28: the phone UI was rewritten to the design in `design/mobile/`; `docs/MOBILE_UI.md` describes it and replaces the
+  UI descriptions above. The app is now Mobicraft (`app.mobicraft.editor`), with its own icon and no ArtCraft branding.
+* Android lessons: use the Activity (`activity_as_ptr`), not the `ndk_context` Application, for insets, pickers and the
+  gallery; pick one graphics backend per start (`phone_backend`); keep settings in the app's own folder (`DirConfig`).
+* Formats this build cannot encode are no longer offered (`effectcraft_export::available_formats`).
 * PC 0.14.0 brought in (version, CI and packaging files only; the rest of 0.13 -> 0.14 was identical).
 * From the MobiEffects ("mobicraft") copy of this project: the layer sheet is much fuller (quick Visible / Solo /
   Lock, Blending Mode, Track Matte, **Parent & Link picker**, Layer Styles, keyframe and timing actions, label

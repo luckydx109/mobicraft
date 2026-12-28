@@ -1,0 +1,8 @@
+asset:        mobicraft-export.png
+title:        Mobicraft Export page
+author:       Mobicraft contributors
+source:       original work (headless render of the phone UI via crates/ui-egui/examples/snapshot.rs)
+license:      MIT OR Apache-2.0
+license-file:
+added:        2026-12-28 by Claude (agent) for luckydx109
+notes:        Screenshot of Mobicraft only. The composition shown ("Launch Teaser") was made with the app's own shapes, text and effects.
