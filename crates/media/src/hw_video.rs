@@ -13,10 +13,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use craft_media::isobmff::{CodecConfig, SampleEntry};
 use filmcraft_codecs::video::{H264Decoder, HevcDecoder};
 use filmcraft_codecs::{CodecError, DecodedFrame, VideoDecoder};
 use filmcraft_frame::{Chroma, PixelData, VideoFrame};
-use filmcraft_isobmff::{CodecConfig, SampleEntry};
 
 type Result<T> = std::result::Result<T, CodecError>;
 
@@ -67,6 +67,12 @@ const PATIENCE: Duration = Duration::from_secs(3);
 pub fn register(spawn: Spawn) {
     let _ = SPAWN.set(spawn);
     filmcraft_codecs::register_video_decoder(factory);
+}
+
+/// Movies in `codec` go to the video chip: there is one, and it didn't keep failing.
+pub(crate) fn wanted(codec: craft_media::CodecId) -> bool {
+    use craft_media::CodecId::{H264, Hevc};
+    matches!(codec, H264 | Hevc) && SPAWN.get().is_some() && FAILURES.load(Ordering::Relaxed) < MAX_FAILURES
 }
 
 fn factory(entry: &SampleEntry) -> Option<Result<Box<dyn VideoDecoder>>> {
@@ -434,7 +440,7 @@ impl VideoDecoder for HwDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use filmcraft_isobmff::{HevcConfig, VideoParams};
+    use craft_media::isobmff::{HevcConfig, VideoParams};
     use std::sync::mpsc::{channel, sync_channel};
 
     #[test]

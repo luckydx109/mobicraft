@@ -1,5 +1,5 @@
 //! Generate effects, batch 2: Cell Pattern (Worley), Ellipse, Lens Flare, Beam, Radio Waves,
-//! Advanced Lightning, CC Light Rays, CC Light Burst 2.5, CC Light Sweep.
+//! Advanced Lightning, Light Rays, Radial Light Burst, Light Sweep.
 //!
 //! All designs are original procedural renderings written from the public descriptions of what
 //! each effect produces.
@@ -12,26 +12,11 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::Px;
 use rayon::prelude::*;
 
-use crate::util::{Plane, Rng, gauss_plane, hash1, layer_rect, lerp3, map_xy, smoothstep, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
+use crate::util::{Plane, Rng, gauss_plane, hash1, layer_rect, lerp3, map_xy, over, smoothstep, unpremul};
+use crate::{Buf, EffectCtx, EffectSpec, col, num, p, pct, popup, pt, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Generate", params, render, gpu: false, float: true }
-}
-
-fn pt(x: f64, y: f64) -> Value {
-    Value::Vec2([x, y])
-}
-
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
-}
-
-/// Premultiplied "over": `src` on top of `dst`.
-#[inline]
-fn over(dst: Px, src: Px) -> Px {
-    let k = 1.0 - src[3];
-    [src[0] + dst[0] * k, src[1] + dst[1] * k, src[2] + dst[2] * k, src[3] + dst[3] * k]
 }
 
 /// Add light (straight rgb `l`, coverage `la`) onto a premultiplied pixel.
@@ -40,8 +25,6 @@ fn add_light(px: Px, l: [f32; 3], la: f32) -> Px {
     let la = la.clamp(0.0, 1.0);
     [px[0] + l[0], px[1] + l[1], px[2] + l[2], (px[3] + la * (1.0 - px[3])).clamp(0.0, 1.0)]
 }
-
-// ---------------------------------------------------------------- Cell Pattern
 
 /// Cell Pattern options. The HQ variants share the shaping of their standard counterparts but
 /// search a wider neighbourhood of cells (no artefacts at high Disperse) and anti-alias the
@@ -61,7 +44,7 @@ const CELL_PATTERNS: [&str; 12] = [
     "Tubular",
 ];
 
-/// Shaping used for Cell Pattern option `i` (see [`cell_value`]).
+/// Shaping used for Cell Pattern option `i` (see `cell_value`).
 pub fn pattern_kind(i: u32) -> u32 {
     match i {
         0..=5 => i,
@@ -176,8 +159,6 @@ fn cell_pattern(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Ellipse
-
 fn ellipse(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = b.to_px(ctx.params.v2("center"));
     let rx = (ctx.params.f("width") * b.scale * 0.5).max(0.5);
@@ -205,8 +186,6 @@ fn ellipse(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---------------------------------------------------------------- Lens Flare
 
 /// A Lens Flare ghost: position along the flare axis, radius (fraction of the diagonal), colour,
 /// strength, ring or disc.
@@ -241,8 +220,16 @@ pub fn flare_ghosts(lens: u32) -> Vec<Ghost> {
     }
 }
 
+/// Shared CPU/GPU Lens Flare controls. Absent controls retain the original look.
+pub fn flare_style(params: &crate::Params) -> (f64, f64, [f32; 4], [f32; 4]) {
+    let length = params.get("spikeLength").map_or(100.0, Value::as_f64);
+    let angle = params.f("spikeRotation").rem_euclid(360.0).to_radians();
+    (angle, 0.3 * (length / 100.0).clamp(0.0, 4.0), params.color("flareColor"), params.color("spikeColor"))
+}
+
 fn lens_flare(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let f = b.to_px(ctx.params.v2("flareCenter"));
+    let (rotation, length, flare_color, spike_color) = flare_style(ctx.params);
     let bright = (ctx.params.f("flareBrightness") / 100.0) as f32;
     let lens = ctx.params.e("lensType");
     let blend = (ctx.params.f("blendWithOriginal") / 100.0) as f32;
@@ -260,14 +247,9 @@ fn lens_flare(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let r = (dx * dx + dy * dy).sqrt() / diag;
         let th = dy.atan2(dx);
         let core = 1.5 * (-(r / core_k).powi(2)).exp() + 0.25 * (-r / 0.12).exp();
-        let streak = (rays * 0.5 * th).cos().abs().powi(40) * (-r / 0.3).exp() * 0.35;
+        let streak = if length > 0.0 { (rays * 0.5 * (th - rotation)).cos().abs().powi(40) * (-r / length).exp() * 0.35 } else { 0.0 };
         let halo = (-((r - halo_r) / 0.012).powi(2)).exp() * 0.12;
-        let base = (core + streak) as f32;
-        let mut l = [base, base * 0.95, base * 0.85];
-        let hal = halo as f32;
-        l[0] += hal * 0.6;
-        l[1] += hal * 0.8;
-        l[2] += hal;
+        let mut l = [halo as f32 * 0.6, halo as f32 * 0.8, halo as f32];
         for g in &gs {
             let gx = f.0 + (c.0 - f.0) * g.t;
             let gy = f.1 + (c.1 - f.1) * g.t;
@@ -277,15 +259,17 @@ fn lens_flare(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 l[i] += g.c[i] * g.k * v;
             }
         }
-        let l = l.map(|v| v * bright);
+        let warm = [1.0, 0.95, 0.85];
+        let l = std::array::from_fn(|i| {
+            let center = ((core * flare_color[i] as f64 + streak * spike_color[i] as f64) as f32) * warm[i];
+            (center + l[i] * flare_color[i]) * bright
+        });
         let la = l[0].max(l[1]).max(l[2]).min(1.0);
         let o = add_light(px, l, la);
         crate::util::lerp4(o, px, blend)
     });
     b
 }
-
-// ---------------------------------------------------------------- Beam
 
 fn beam(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let s = b.to_px(ctx.params.v2("startPoint"));
@@ -328,7 +312,7 @@ fn beam(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Radio Waves
+// Radio Waves
 
 /// Distance from `p` (relative to the wave centre) to a closed outline `pts`, measured along
 /// the ray from the centre and corrected to the edge normal.
@@ -591,7 +575,10 @@ pub fn radio_plan(ctx: &EffectCtx, b: &Buf) -> Option<RadioPlan> {
                 let sides = pr.f("polygon/sides").round().clamp(3.0, 64.0);
                 let star = pr.b("polygon/star");
                 let depth = pr.f("polygon/starDepth").clamp(-1.0, 1.0);
-                if sides >= 64.0 && !star {
+                let curve = (pr.f("polygon/curveSize") / 100.0).clamp(0.0, 1.0);
+                let curvy = (pr.f("polygon/curvyness") / 100.0).clamp(-1.0, 1.0);
+                let curved = curve > 0.0 && curvy != 0.0;
+                if sides >= 64.0 && !star && !curved {
                     return None;
                 }
                 let n = sides as usize;
@@ -600,7 +587,35 @@ pub fn radio_plan(ctx: &EffectCtx, b: &Buf) -> Option<RadioPlan> {
                 } else {
                     (0..n).map(|i| (2.0 * PI * i as f64 / n as f64 - PI / 2.0, 1.0)).collect()
                 };
-                Some(unit.iter().map(|&(a, k)| ((a + rotation).cos() * radius * k, (a + rotation).sin() * radius * k)).collect())
+                let corners: Vec<(f64, f64)> = unit.iter().map(|&(a, k)| ((a + rotation).cos() * radius * k, (a + rotation).sin() * radius * k)).collect();
+                if !curved {
+                    return Some(corners);
+                }
+                // Curve Size is the part of each edge (centred) that bows; Curvyness is how far
+                // it bows outward (negative: inward), as a fraction of the edge length.
+                // The straight ends are single segments; the bowed interval [t0, t1] is
+                // subdivided, so every Curve Size draws its own curve.
+                const SUB: usize = 16;
+                let (t0, t1) = (0.5 - curve * 0.5, 0.5 + curve * 0.5);
+                let m = corners.len();
+                let mut pts = Vec::with_capacity(m * (SUB + 2));
+                for i in 0..m {
+                    let (a, z) = (corners[i], corners[(i + 1) % m]);
+                    let (ex, ey) = (z.0 - a.0, z.1 - a.1);
+                    let len = (ex * ex + ey * ey).sqrt();
+                    let (nx, ny) = if len > 1e-9 { (ey / len, -ex / len) } else { (0.0, 0.0) };
+                    pts.push(a);
+                    for j in 0..=SUB {
+                        let t = t0 + (t1 - t0) * j as f64 / SUB as f64;
+                        if t <= 0.0 || t >= 1.0 {
+                            continue;
+                        }
+                        let u = ((t - 0.5).abs() * 2.0 / curve).min(1.0);
+                        let bow = (1.0 - u * u) * curvy * len * 0.5;
+                        pts.push((a.0 + ex * t + nx * bow, a.1 + ey * t + ny * bow));
+                    }
+                }
+                Some(pts)
             });
             Some(Wave {
                 centre,
@@ -653,8 +668,6 @@ fn radio_waves(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Advanced Lightning
-
 /// A bolt segment of Advanced Lightning: start, end (buffer px) and intensity.
 pub type BoltSeg = ((f64, f64), (f64, f64), f32);
 type Seg = BoltSeg;
@@ -692,18 +705,33 @@ impl BoltCfg<'_> {
     }
 }
 
-/// Grow a bolt from `a` to `z` by midpoint displacement (`depth` levels), forking at random.
-/// Segments go to `out` with their intensity; `mains` marks the main core's segments.
-#[allow(clippy::too_many_arguments)]
-fn bolt(cfg: &BoltCfg, a: (f64, f64), z: (f64, f64), depth: u32, inten: f32, main: bool, rng: &mut Rng, out: &mut Vec<Seg>, mains: &mut Vec<bool>) {
-    if out.len() > 20_000 {
+/// One branch's geometry and recursive growth state.
+struct BoltBranch {
+    start: (f64, f64),
+    end: (f64, f64),
+    depth: u32,
+    intensity: f32,
+    main: bool,
+}
+
+/// Segments and their matching main-core flags, kept in the same traversal order.
+#[derive(Default)]
+struct BoltOutput {
+    segments: Vec<Seg>,
+    mains: Vec<bool>,
+}
+
+/// Grow a branch by midpoint displacement, recursively appending its segments and forks.
+fn bolt(cfg: &BoltCfg, branch: BoltBranch, rng: &mut Rng, output: &mut BoltOutput) {
+    let BoltBranch { start: a, end: z, depth, intensity: inten, main } = branch;
+    if output.segments.len() > 20_000 {
         return;
     }
     let (dx, dy) = (z.0 - a.0, z.1 - a.1);
     let len = (dx * dx + dy * dy).sqrt();
     if depth == 0 || len < 1.0 {
-        out.push((a, z, inten));
-        mains.push(main);
+        output.segments.push((a, z, inten));
+        output.mains.push(main);
         return;
     }
     let (nx, ny) = (-dy / len.max(1e-9), dx / len.max(1e-9));
@@ -725,8 +753,8 @@ fn bolt(cfg: &BoltCfg, a: (f64, f64), z: (f64, f64), depth: u32, inten: f32, mai
     if cfg.obstacle > 0.0 && !main && cfg.alpha_at(m) > 0.5 && rng.f() < cfg.obstacle / 10.0 {
         return;
     }
-    bolt(cfg, a, m, depth - 1, inten, main, rng, out, mains);
-    bolt(cfg, m, z, depth - 1, inten, main, rng, out, mains);
+    bolt(cfg, BoltBranch { start: a, end: m, depth: depth - 1, intensity: inten, main }, rng, output);
+    bolt(cfg, BoltBranch { start: m, end: z, depth: depth - 1, intensity: inten, main }, rng, output);
     if rng.f() < cfg.fork && inten > cfg.term && len >= cfg.min_fork {
         let ang = rng.s() * 0.7;
         let (s, c) = ang.sin_cos();
@@ -734,7 +762,7 @@ fn bolt(cfg: &BoltCfg, a: (f64, f64), z: (f64, f64), depth: u32, inten: f32, mai
         let k = 1.2;
         // Fork Strength 50 % keeps the decayed intensity; Fork Variation randomises it.
         let fi = inten * (1.0 - cfg.decay) * cfg.fork_strength * 2.0 * if cfg.fork_var > 0.0 { 1.0 - cfg.fork_var * rng.f() as f32 } else { 1.0 };
-        bolt(cfg, m, (m.0 + fx * k, m.1 + fy * k), depth.saturating_sub(1), fi.min(1.0), false, rng, out, mains);
+        bolt(cfg, BoltBranch { start: m, end: (m.0 + fx * k, m.1 + fy * k), depth: depth.saturating_sub(1), intensity: fi.min(1.0), main: false }, rng, output);
     }
 }
 
@@ -772,10 +800,9 @@ pub fn lightning_segments(ctx: &EffectCtx, b: &Buf) -> Vec<Seg> {
         fork_strength: (g("expertSettings/forkStrength", 50.0) / 100.0).clamp(0.0, 1.0) as f32,
         fork_var: (g("expertSettings/forkVariation", 0.0) / 100.0).clamp(0.0, 1.0) as f32,
     };
-    let mut segs = Vec::new();
-    let mut mains = Vec::new();
+    let mut output = BoltOutput::default();
     let (h, w) = (b.img.height as f64, b.img.width as f64);
-    let mut go = |a, z, depth, cfg: &BoltCfg, rng: &mut Rng| bolt(cfg, a, z, depth, 1.0, true, rng, &mut segs, &mut mains);
+    let mut go = |a, z, depth, cfg: &BoltCfg, rng: &mut Rng| bolt(cfg, BoltBranch { start: a, end: z, depth, intensity: 1.0, main: true }, rng, &mut output);
     // LIGHTNING_TYPES order.
     match kind {
         // Direction: travels toward the Direction point and beyond.
@@ -811,6 +838,7 @@ pub fn lightning_segments(ctx: &EffectCtx, b: &Buf) -> Vec<Seg> {
         // Strike.
         _ => go(o, d, depth, &cfg, &mut rng),
     }
+    let BoltOutput { segments: mut segs, mains } = output;
     let dist = |p: (f64, f64)| ((p.0 - o.0).powi(2) + (p.1 - o.1).powi(2)).sqrt();
     let far = segs.iter().map(|(_, z, _)| dist(*z)).fold(1e-9, f64::max);
     // Decay Main Core: the whole bolt fades with distance from the origin.
@@ -882,7 +910,7 @@ fn advanced_lightning(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- CC Light Rays / Burst
+// Light Rays / Burst
 
 const RAY_STEPS: usize = 32;
 
@@ -896,6 +924,9 @@ fn light_rays(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let from_src = ctx.params.b("colorFromSource");
     let color = ctx.params.color("color");
     let mode = ctx.params.e("transferMode");
+    // Direction: rays stream away from the centre (the default) or toward it.
+    let dir_sign = if ctx.params.e("direction") == 1 { -1.0 } else { 1.0 };
+    let brighten = ctx.params.get("allowBrightening").is_none_or(|v| v.as_bool());
     let src = b.img.clone();
     let mask = |x: f64, y: f64| {
         let (dx, dy) = ((x - c.0).abs(), (y - c.1).abs());
@@ -906,7 +937,7 @@ fn light_rays(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let (pxx, pyy) = (x as f64 + 0.5, y as f64 + 0.5);
         let mut acc = [0.0f32; 4];
         for i in 0..RAY_STEPS {
-            let s = 1.0 - k * i as f64 / RAY_STEPS as f64;
+            let s = 1.0 - dir_sign * k * i as f64 / RAY_STEPS as f64;
             let (qx, qy) = (c.0 + (pxx - c.0) * s, c.1 + (pyy - c.1) * s);
             let m = mask(qx, qy);
             if m <= 0.0 {
@@ -924,7 +955,7 @@ fn light_rays(ctx: &EffectCtx, mut b: Buf) -> Buf {
             ray = [color[0] * l, color[1] * l, color[2] * l, ray[3]];
         }
         let la = ray[3].min(1.0);
-        match mode {
+        let out = match mode {
             1 => [px[0].max(ray[0]), px[1].max(ray[1]), px[2].max(ray[2]), px[3].max(la)],
             2 => {
                 let s = |a: f32, b: f32| a + b - a * b;
@@ -932,7 +963,9 @@ fn light_rays(ctx: &EffectCtx, mut b: Buf) -> Buf {
             }
             3 => [ray[0], ray[1], ray[2], la],
             _ => add_light(px, [ray[0], ray[1], ray[2]], la),
-        }
+        };
+        // Allow Brightening off: the rays never make a pixel brighter than it was.
+        if brighten { out } else { [out[0].min(px[0]), out[1].min(px[1]), out[2].min(px[2]), out[3].min(px[3])] }
     });
     b
 }
@@ -944,11 +977,13 @@ fn light_burst(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let mode = ctx.params.e("burst");
     let set_color = ctx.params.b("setColor");
     let color = ctx.params.color("color");
+    // Halo Alpha: the rays' own alpha forms a halo around the shape; off keeps the layer's alpha.
+    let halo = ctx.params.get("haloAlpha").is_none_or(|v| v.as_bool());
     if k <= 0.0 && (inten - 1.0).abs() < 1e-6 && !set_color {
         return b;
     }
     let src = b.img.clone();
-    map_xy(&mut b.img, |x, y, _| {
+    map_xy(&mut b.img, |x, y, orig| {
         let (pxx, pyy) = (x as f64 + 0.5, y as f64 + 0.5);
         let mut acc = [0.0f32; 4];
         let mut wsum = 0.0f32;
@@ -987,12 +1022,15 @@ fn light_burst(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let l = luminance(sc[0], sc[1], sc[2]) * a;
             o = [color[0] * l, color[1] * l, color[2] * l, a];
         }
-        [o[0] * inten, o[1] * inten, o[2] * inten, (o[3] * inten).clamp(0.0, 1.0)]
+        let mut out = [o[0] * inten, o[1] * inten, o[2] * inten, (o[3] * inten).clamp(0.0, 1.0)];
+        if !halo && out[3] > orig[3] {
+            let k = if out[3] > 1e-6 { orig[3] / out[3] } else { 0.0 };
+            out = [out[0] * k, out[1] * k, out[2] * k, orig[3]];
+        }
+        out
     });
     b
 }
-
-// ---------------------------------------------------------------- CC Light Sweep
 
 fn light_sweep(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = b.to_px(ctx.params.v2("center"));
@@ -1085,6 +1123,10 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("flareBrightness", "Flare Brightness", num(100.0), slider(0.0, 300.0, 10.0, 300.0, 0)),
                 p("lensType", "Lens Type", Value::Enum(0), popup(&["50-300mm Zoom", "35mm Prime", "105mm Prime"])),
                 p("blendWithOriginal", "Blend With Original", num(0.0), pct()),
+                p("spikeRotation", "Spike Rotation", num(0.0), ang()),
+                p("spikeLength", "Spike Length", num(100.0), slider(0.0, 400.0, 0.0, 200.0, 0)),
+                p("flareColor", "Flare Color", col(1.0, 1.0, 1.0), ParamUi::Color),
+                p("spikeColor", "Spike Color", col(1.0, 1.0, 1.0), ParamUi::Color),
             ],
             lens_flare,
         ),
@@ -1096,8 +1138,8 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("endPoint", "Ending Point", pt(0.75, 0.5), ParamUi::Point),
                 p("length", "Length", num(25.0), pct()),
                 p("time", "Time", num(0.0), pct()),
-                p("startThickness", "Starting Thickness", num(8.0), slider(0.0, 1000.0, 0.0, 100.0, 1)),
-                p("endThickness", "Ending Thickness", num(8.0), slider(0.0, 1000.0, 0.0, 100.0, 1)),
+                p("startThickness", "Starting Thickness", num(8.0), slider(0.0, 4000.0, 0.0, 100.0, 1)),
+                p("endThickness", "Ending Thickness", num(8.0), slider(0.0, 4000.0, 0.0, 100.0, 1)),
                 p("softness", "Softness", num(20.0), pct()),
                 p("insideColor", "Inside Color", col(1.0, 1.0, 1.0), ParamUi::Color),
                 p("outsideColor", "Outside Color", col(0.4, 0.4, 1.0), ParamUi::Color),
@@ -1115,6 +1157,8 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("renderQuality", "Render Quality", num(4.0), slider(1.0, 10.0, 1.0, 10.0, 0)),
                 p("waveType", "Wave Type", Value::Enum(0), popup(&RW_TYPES)),
                 p("polygon/sides", "Sides", num(64.0), slider(3.0, 64.0, 3.0, 64.0, 0)),
+                p("polygon/curveSize", "Curve Size", num(0.0), pct()),
+                p("polygon/curvyness", "Curvyness", num(50.0), slider(-100.0, 100.0, -100.0, 100.0, 1)),
                 p("polygon/star", "Star", Value::Bool(false), ParamUi::Checkbox),
                 p("polygon/starDepth", "Star Depth", num(-0.3), slider(-1.0, 1.0, -1.0, 1.0, 2)),
                 p("imageContour/sourceLayer", "Source Layer", Value::Layer(None), ParamUi::Layer),
@@ -1177,14 +1221,16 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.generate.cclightrays",
-            "CC Light Rays",
+            "Light Rays",
             vec![
                 p("intensity", "Intensity", num(100.0), slider(0.0, 600.0, 0.0, 200.0, 1)),
                 p("center", "Center", pt(0.5, 0.5), ParamUi::Point),
                 p("radius", "Radius", num(40.0), slider(0.0, 4000.0, 0.0, 400.0, 1)),
                 p("warpSoftness", "Warp Softness", num(50.0), slider(0.0, 400.0, 0.0, 100.0, 1)),
                 p("shape", "Shape", Value::Enum(0), popup(&["Round", "Square"])),
+                p("direction", "Direction", Value::Enum(0), popup(&["Away From Center", "Toward Center"])),
                 p("colorFromSource", "Color from Source", Value::Bool(true), ParamUi::Checkbox),
+                p("allowBrightening", "Allow Brightening", Value::Bool(true), ParamUi::Checkbox),
                 p("color", "Color", col(1.0, 1.0, 1.0), ParamUi::Color),
                 p("transferMode", "Transfer Mode", Value::Enum(0), popup(&["Add", "Lighten", "Screen", "None"])),
             ],
@@ -1192,12 +1238,13 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.generate.cclightburst",
-            "CC Light Burst 2.5",
+            "Radial Light Burst",
             vec![
                 p("center", "Center", pt(0.5, 0.5), ParamUi::Point),
                 p("intensity", "Intensity", num(100.0), slider(0.0, 600.0, 0.0, 200.0, 1)),
                 p("rayLength", "Ray Length", num(50.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
                 p("burst", "Burst", Value::Enum(0), popup(&["Straight", "Fade", "Center"])),
+                p("haloAlpha", "Halo Alpha", Value::Bool(true), ParamUi::Checkbox),
                 p("setColor", "Set Color", Value::Bool(false), ParamUi::Checkbox),
                 p("color", "Color", col(1.0, 1.0, 1.0), ParamUi::Color),
             ],
@@ -1205,7 +1252,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.generate.cclightsweep",
-            "CC Light Sweep",
+            "Light Sweep",
             vec![
                 p("center", "Center", pt(0.5, 0.5), ParamUi::Point),
                 p("direction", "Direction", num(-30.0), ang()),
@@ -1223,315 +1270,4 @@ pub fn specs() -> Vec<EffectSpec> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Params;
-    use effectcraft_raster::Image;
-
-    fn run(id: &str, set: &[(&str, Value)], img: Image) -> Buf {
-        let s = crate::find(id).unwrap();
-        let mut params = Params { values: s.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
-        let ls = [img.width as f64, img.height as f64];
-        for p in &s.params {
-            if let (ParamUi::Point, Value::Vec2(v)) = (&p.ui, &p.default) {
-                params.values.insert(p.id.to_string(), Value::Vec2([v[0] * ls[0], v[1] * ls[1]]));
-            }
-        }
-        for (k, v) in set {
-            params.values.insert(k.to_string(), v.clone());
-        }
-        let ctx = EffectCtx { params: &params, time: 0.5, layer_size: ls, seed: 3, adjustment: false, env: Default::default() };
-        crate::apply(s, &ctx, Buf { img, offset: [0.0, 0.0], scale: 1.0 })
-    }
-
-    #[test]
-    fn cell_pattern_is_deterministic_and_seeded() {
-        let a = run("ec.generate.cellpattern", &[("size", num(10.0))], Image::new(40, 30));
-        let b2 = run("ec.generate.cellpattern", &[("size", num(10.0))], Image::new(40, 30));
-        assert_eq!(a.img, b2.img);
-        let c = run("ec.generate.cellpattern", &[("size", num(10.0)), ("evolutionOptions/randomSeed", num(5.0))], Image::new(40, 30));
-        assert_ne!(a.img, c.img);
-        assert!(a.img.data.iter().all(|p| p[3] == 1.0 && (0.0..=1.0).contains(&p[0])));
-    }
-
-    #[test]
-    fn ellipse_ring_coverage() {
-        let o = run("ec.generate.ellipse", &[("width", num(40.0)), ("height", num(40.0)), ("thickness", num(6.0))], Image::new(64, 64));
-        // Ring passes through (32 + 20, 32); centre is empty.
-        assert!(o.img.get(51, 32)[3] > 0.9, "{:?}", o.img.get(51, 32));
-        assert!(o.img.get(32, 32)[3] < 1e-3);
-        assert!(o.img.get(2, 2)[3] < 1e-3);
-    }
-
-    #[test]
-    fn lightning_is_deterministic_per_conductivity() {
-        let a = run("ec.generate.advancedlightning", &[], Image::new(64, 48));
-        let b2 = run("ec.generate.advancedlightning", &[], Image::new(64, 48));
-        assert_eq!(a.img, b2.img);
-        assert!(a.img.data.iter().any(|p| p[3] > 0.5));
-        let c = run("ec.generate.advancedlightning", &[("conductivityState", num(11.0))], Image::new(64, 48));
-        assert_ne!(a.img, c.img);
-    }
-
-    #[test]
-    fn beam_draws_between_points() {
-        let o = run("ec.generate.beam", &[("length", num(100.0)), ("softness", num(0.0))], Image::new(64, 32));
-        assert!(o.img.get(32, 16)[3] > 0.99);
-        assert!(o.img.get(32, 2)[3] < 1e-3);
-        assert!(o.img.get(2, 16)[3] < 1e-3);
-    }
-
-    #[test]
-    fn cell_pattern_tiles() {
-        // 4×4-cell tiles of 8 px: the pattern repeats every 32 px.
-        let set = [
-            ("size", num(8.0)),
-            ("tilingOptions/enableTiling", Value::Bool(true)),
-            ("tilingOptions/cellsHorizontal", num(4.0)),
-            ("tilingOptions/cellsVertical", num(4.0)),
-        ];
-        let o = run("ec.generate.cellpattern", &set, Image::new(64, 64));
-        for (x, y) in [(3, 5), (10, 20), (17, 2)] {
-            let (a, b2) = (o.img.get(x, y), o.img.get(x + 32, y + 32));
-            assert!((a[0] - b2[0]).abs() < 1e-4, "{x},{y}: {a:?} vs {b2:?}");
-        }
-    }
-
-    #[test]
-    fn radio_waves_expansion_velocity_and_star() {
-        let r = |set: &[(&str, Value)], t: f64| {
-            let s = crate::find("ec.generate.radiowaves").unwrap();
-            let mut params = Params { values: s.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
-            params.values.insert("producerPoint".into(), Value::Vec2([32.0, 32.0]));
-            for (k, v) in set {
-                params.values.insert(k.to_string(), v.clone());
-            }
-            let ctx = EffectCtx { params: &params, time: t, layer_size: [64.0, 64.0], seed: 3, adjustment: false, env: Default::default() };
-            crate::apply(s, &ctx, Buf { img: Image::new(64, 64), offset: [0.0, 0.0], scale: 1.0 })
-        };
-        // One wave born at t = 0, 0.2 s old: radius = Expansion × age = 20 px.
-        let base = [("waveMotion/expansion", num(100.0)), ("waveMotion/frequency", num(0.5))];
-        let o = r(&base, 0.2);
-        assert!(o.img.get(52, 32)[3] > 0.9, "{:?}", o.img.get(52, 32));
-        assert!(o.img.get(32, 32)[3] < 0.01);
-        // Velocity moves the wave toward Direction (90° = right).
-        let mut moving = base.to_vec();
-        moving.push(("waveMotion/velocity", num(50.0)));
-        let o = r(&moving, 0.2);
-        assert!(o.img.get(62, 32)[3] > 0.9 && o.img.get(52, 32)[3] < 0.5, "{:?}", o.img.get(62, 32));
-        // A 4-point star: the outline dips toward the centre between the points.
-        let mut star = base.to_vec();
-        star.extend([("polygon/sides", num(4.0)), ("polygon/star", Value::Bool(true)), ("polygon/starDepth", num(-0.5))]);
-        let o = r(&star, 0.2);
-        assert!(o.img.get(32, 12)[3] > 0.9, "point straight up");
-        // Between points (45°) the outline sits near half the radius.
-        assert!(o.img.get(39, 24)[3] > 0.5, "{:?}", o.img.get(39, 24));
-        assert!(o.img.get(46, 18)[3] < 0.01, "no circle there");
-    }
-
-    #[test]
-    fn lightning_alpha_obstacle_and_expert_settings() {
-        let sum = |i: &Image| i.data.iter().map(|p| p[3]).sum::<f32>();
-        let alpha_in = |img: &Image, src: &Image| img.data.iter().zip(&src.data).filter(|(_, s)| s[3] > 0.5).map(|(p, _)| p[3]).sum::<f32>();
-        // A wall of opaque pixels across the middle of the bolt's path.
-        let mut wall = Image::new(64, 48);
-        for y in 0..48 {
-            for x in 0..64 {
-                if (18..30).contains(&y) && x < 50 {
-                    wall.set(x, y, [0.0, 0.0, 0.0, 1.0]);
-                }
-            }
-        }
-        let opts = |o: f64| {
-            vec![("alphaObstacle", num(o)), ("compositeOnOriginal", Value::Bool(false)), ("glowSettings/glowRadius", num(0.0)), ("forking", num(60.0))]
-        };
-        let free = run("ec.generate.advancedlightning", &opts(0.0), wall.clone());
-        let avoid = run("ec.generate.advancedlightning", &opts(10.0), wall.clone());
-        assert!(alpha_in(&avoid.img, &wall) < alpha_in(&free.img, &wall), "{} vs {}", alpha_in(&avoid.img, &wall), alpha_in(&free.img, &wall));
-        // Fractal Type, Core Drain, Fork Strength, Termination Threshold, Min Fork Distance.
-        let base = run("ec.generate.advancedlightning", &[], Image::new(64, 48));
-        for (id, v) in [
-            ("expertSettings/fractalType", Value::Enum(2)),
-            ("expertSettings/coreDrain", num(100.0)),
-            ("expertSettings/forkStrength", num(100.0)),
-            ("expertSettings/forkVariation", num(100.0)),
-        ] {
-            assert_ne!(run("ec.generate.advancedlightning", &[(id, v)], Image::new(64, 48)).img, base.img, "{id}");
-        }
-        let drained = run("ec.generate.advancedlightning", &[("expertSettings/coreDrain", num(100.0))], Image::new(64, 48));
-        assert!(sum(&drained.img) < sum(&base.img));
-        let no_forks = run("ec.generate.advancedlightning", &[("expertSettings/minForkDistance", num(1000.0))], Image::new(64, 48));
-        let term = run("ec.generate.advancedlightning", &[("expertSettings/terminationThreshold", num(100.0))], Image::new(64, 48));
-        assert_eq!(no_forks.img, term.img, "no forks either way");
-        assert!(sum(&no_forks.img) < sum(&base.img));
-    }
-
-    #[test]
-    fn lightning_types_and_decay_main_core() {
-        let a = run("ec.generate.advancedlightning", &[], Image::new(64, 48));
-        let strike = run("ec.generate.advancedlightning", &[("lightningType", Value::Enum(1))], Image::new(64, 48));
-        assert_eq!(a.img, strike.img, "Strike is the default");
-        for t in 0..8 {
-            let o = run("ec.generate.advancedlightning", &[("lightningType", Value::Enum(t))], Image::new(64, 48));
-            assert!(o.img.data.iter().any(|p| p[3] > 0.3), "type {t} draws");
-        }
-        let sum = |i: &Image| i.data.iter().map(|p| p[3]).sum::<f32>();
-        let d = run("ec.generate.advancedlightning", &[("decayMainCore", Value::Bool(true)), ("decay", num(0.9))], Image::new(64, 48));
-        let n = run("ec.generate.advancedlightning", &[("decay", num(0.9))], Image::new(64, 48));
-        assert!(sum(&d.img) < sum(&n.img));
-    }
-
-    #[test]
-    fn beam_3d_perspective_controls_thickness() {
-        // Short beam near the start: with 3D Perspective its thickness comes from its position
-        // (thin, near the start); without, its head takes the full ending thickness.
-        let set = |p: bool| {
-            vec![
-                ("length", num(20.0)),
-                ("time", num(0.0)),
-                ("softness", num(0.0)),
-                ("startThickness", num(2.0)),
-                ("endThickness", num(20.0)),
-                ("perspective3d", Value::Bool(p)),
-            ]
-        };
-        let on = run("ec.generate.beam", &set(true), Image::new(64, 32));
-        let off = run("ec.generate.beam", &set(false), Image::new(64, 32));
-        let sum = |i: &Image| i.data.iter().map(|p| p[3]).sum::<f32>();
-        assert!(sum(&off.img) > sum(&on.img) * 1.5, "{} {}", sum(&off.img), sum(&on.img));
-    }
-
-    #[test]
-    fn lens_flare_brightest_at_center() {
-        let o = run("ec.generate.lensflare", &[], Image::new(64, 64));
-        let c = o.img.get(16, 16)[0];
-        assert!(c > o.img.get(60, 4)[0]);
-        assert!(c > 0.5);
-    }
-
-    fn rw(set: &[(&str, Value)], t: f64, env: crate::EffectEnv) -> Image {
-        let mut v: Vec<(&str, Value)> =
-            vec![("producerPoint", Value::Vec2([32.0, 32.0])), ("waveMotion/frequency", num(0.5)), ("waveMotion/expansion", num(100.0))];
-        v.extend_from_slice(set);
-        crate::run_fx("ec.generate.radiowaves", &v, Image::new(64, 64), t, env).img
-    }
-
-    #[test]
-    fn signed_distance_of_a_square() {
-        let (w, h) = (20, 20);
-        let inside: Vec<bool> = (0..w * h).map(|i| (5..15).contains(&(i % w)) && (5..15).contains(&(i / w))).collect();
-        let d = crate::util::signed_distance(&inside, w, h);
-        assert!((d.get(10, 10) + 4.5).abs() < 1e-4, "{}", d.get(10, 10));
-        assert!((d.get(0, 10) - 4.5).abs() < 1e-4, "{}", d.get(0, 10));
-        assert!((d.get(0, 0) - (50f32.sqrt() - 0.5)).abs() < 1e-4);
-    }
-
-    #[test]
-    fn radio_waves_mask_contours_profile_reflection_and_birth() {
-        // Mask waves: a 10×10 square mask; after 0.1 s (10 px) the wave is 10 px outside it.
-        let sq = crate::MaskShape { name: String::new(), points: vec![[27.0, 27.0], [37.0, 27.0], [37.0, 37.0], [27.0, 37.0]], closed: true, inverted: false };
-        let masks = [sq];
-        let env = crate::EffectEnv { masks: &masks, ..Default::default() };
-        let m = rw(&[("waveType", Value::Enum(2)), ("waveMask/mask", num(1.0))], 0.1, env);
-        assert!(m.get(47, 32)[3] > 0.9, "{:?}", m.get(47, 32));
-        assert!(m.get(32, 32)[3] < 0.01 && m.get(40, 32)[3] < 0.01);
-        // Rounded corner: diagonal distance 10 from (37, 37).
-        assert!(m.get(44, 44)[3] > 0.5, "{:?}", m.get(44, 44));
-        // No mask chosen: nothing drawn.
-        assert!(rw(&[("waveType", Value::Enum(2))], 0.1, env).data.iter().all(|p| p[3] == 0.0));
-        // Image Contours: the bright square of a source layer.
-        struct Src;
-        impl crate::EffectHost for Src {
-            fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
-                let mut img = Image::new(64, 64);
-                for y in 27..37 {
-                    for x in 27..37 {
-                        img.set(x, y, [1.0, 1.0, 1.0, 1.0]);
-                    }
-                }
-                Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [64.0, 64.0] })
-            }
-            fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
-                None
-            }
-            fn params_at(&self, t: f64) -> Option<Params> {
-                // Colour animates from red (born at 0) to green (born later).
-                let s = crate::find("ec.generate.radiowaves").unwrap();
-                let mut p = Params { values: s.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
-                p.values.insert("producerPoint".into(), Value::Vec2([32.0, 32.0]));
-                p.values.insert("waveMotion/frequency".into(), num(1.0));
-                p.values.insert("waveMotion/expansion".into(), num(20.0));
-                p.values.insert("waveStroke/color".into(), if t < 0.5 { col(1.0, 0.0, 0.0) } else { col(0.0, 1.0, 0.0) });
-                Some(p)
-            }
-        }
-        let env = crate::EffectEnv { host: Some(&Src), ..Default::default() };
-        let ic = rw(
-            &[
-                ("waveType", Value::Enum(1)),
-                ("imageContour/sourceLayer", Value::Layer(Some(1))),
-                ("imageContour/preBlur", num(0.0)),
-                ("imageContour/tolerance", num(0.0)),
-            ],
-            0.1,
-            env,
-        );
-        assert!(ic.get(47, 32)[3] > 0.9 && ic.get(32, 32)[3] < 0.01, "{:?}", ic.get(47, 32));
-        // Source Center off the square shifts the contour onto the producer point accordingly.
-        let sh = rw(
-            &[
-                ("waveType", Value::Enum(1)),
-                ("imageContour/sourceLayer", Value::Layer(Some(1))),
-                ("imageContour/sourceCenter", Value::Vec2([22.0, 32.0])),
-                ("imageContour/preBlur", num(0.0)),
-                ("imageContour/tolerance", num(0.0)),
-            ],
-            0.1,
-            env,
-        );
-        assert!(sh.get(57, 32)[3] > 0.9, "{:?}", sh.get(57, 32));
-        // Profile: Taper Both thins the stroke edges; Square is solid across.
-        let wide = [("waveStroke/startWidth", num(10.0)), ("waveStroke/endWidth", num(10.0))];
-        let sqr = rw(&wide, 0.2, crate::EffectEnv::default());
-        let mut tap = wide.to_vec();
-        tap.push(("waveStroke/profile", Value::Enum(3)));
-        let tap = rw(&tap, 0.2, crate::EffectEnv::default());
-        assert!(sqr.get(55, 32)[3] > 0.9 && tap.get(55, 32)[3] < 0.6, "{:?} {:?}", sqr.get(55, 32), tap.get(55, 32));
-        assert!(tap.get(52, 32)[3] > 0.8);
-        // Reflection: a fast wave bounces back off the right edge.
-        let fast = [("waveMotion/velocity", num(200.0)), ("waveMotion/expansion", num(10.0))];
-        let gone = rw(&fast, 0.3, crate::EffectEnv::default());
-        let mut rf = fast.to_vec();
-        rf.push(("waveMotion/reflection", Value::Bool(true)));
-        let back = rw(&rf, 0.3, crate::EffectEnv::default());
-        let sum = |i: &Image| i.data.iter().map(|p| p[3]).sum::<f32>();
-        assert!(sum(&back) > sum(&gone) + 5.0, "{} vs {}", sum(&back), sum(&gone));
-        // Parameters Are Set At Birth: the older wave keeps red, the newer one is green.
-        let both = rw(&[("parametersAreSetAt", Value::Enum(0)), ("waveMotion/frequency", num(1.0)), ("waveMotion/expansion", num(20.0))], 1.15, env);
-        let (old, new) = (both.get(55, 32), both.get(35, 32));
-        assert!(old[0] > 0.9 && old[1] < 0.1, "{old:?}");
-        assert!(new[1] > 0.9 && new[0] < 0.1, "{new:?}");
-    }
-
-    #[test]
-    fn cell_pattern_hq_variants_antialias() {
-        let s = crate::find("ec.generate.cellpattern").unwrap();
-        let r = |pat: u32| {
-            let mut params = Params { values: s.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
-            params.values.insert("cellPattern".into(), Value::Enum(pat));
-            params.values.insert("size".into(), num(12.0));
-            let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [48.0, 48.0], seed: 1, adjustment: false, env: Default::default() };
-            crate::apply(s, &ctx, Buf { img: Image::new(48, 48), offset: [0.0; 2], scale: 1.0 }).img
-        };
-        let distinct = |img: &Image| {
-            let mut v: Vec<u32> = img.data.iter().map(|p| (p[0] * 10000.0) as u32).collect();
-            v.sort_unstable();
-            v.dedup();
-            v.len()
-        };
-        let (std, hq) = (r(4), r(9));
-        assert_eq!(CELL_PATTERNS[9], "Crystallize HQ");
-        assert_ne!(std, hq);
-        assert!(distinct(&hq) > distinct(&std) * 2, "{} vs {}", distinct(&hq), distinct(&std));
-    }
-}
+mod tests;

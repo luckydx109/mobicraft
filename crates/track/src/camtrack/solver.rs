@@ -7,9 +7,9 @@ use rayon::prelude::*;
 
 use super::bundle::{self, BaCam, BaObs, BaOpts, FocalMode};
 use super::geometry::{self, Pose};
-use super::linalg::*;
+use super::linalg::{V3, add, log_rot, mm, mt, mtv, mv, norm, normalize, rodrigues, scale, slerp, sub, sym_eigen};
 use super::{CameraSolve, CameraTracks, Distortion, ShotType, SolveMethod, SolveSettings, SolvedFrame, SolvedPoint};
-use crate::fit::{Model, ransac};
+use crate::fit::{Fit, Model, ransac};
 
 fn debug() -> bool {
     std::env::var_os("EC_CAMTRACK_DEBUG").is_some()
@@ -42,13 +42,54 @@ struct Data {
     noise_bits: std::sync::atomic::AtomicU64,
 }
 
+// Input budgets apply before building the duplicated per-frame/per-track lookup tables.
+const MAX_SOLVE_FRAMES: usize = 100_000;
+const MAX_SOLVE_TRACKS: usize = 200_000;
+const MAX_SOLVE_OBSERVATIONS: usize = 2_000_000;
+
+fn validate_tracks(t: &CameraTracks) -> Result<(), SolveError> {
+    if t.frames as usize > MAX_SOLVE_FRAMES || t.tracks.len() > MAX_SOLVE_TRACKS {
+        return err("camera tracks exceed the supported frame or track count");
+    }
+    if t.size.iter().any(|v| !v.is_finite() || *v <= 0.0)
+        || !t.factor.is_finite()
+        || t.factor < 0.0
+        || !t.start.is_finite()
+        || !t.frame_duration.is_finite()
+        || t.frame_duration <= 0.0
+    {
+        return err("camera tracks have invalid dimensions, timing or analysis scale");
+    }
+    let mut count = 0usize;
+    for tr in &t.tracks {
+        count = count
+            .checked_add(tr.pts.len())
+            .filter(|n| *n <= MAX_SOLVE_OBSERVATIONS)
+            .ok_or_else(|| SolveError("camera tracks exceed the supported observation count".into()))?;
+        let end = u32::try_from(tr.pts.len()).ok().and_then(|n| tr.start.checked_add(n));
+        if end.is_none_or(|end| end > t.frames) {
+            return err("camera track extends beyond the clip's frame range");
+        }
+        if tr.pts.iter().flatten().any(|v| !v.is_finite()) {
+            return err("camera track positions must be finite");
+        }
+    }
+    Ok(())
+}
+
 impl Data {
-    fn new(t: &CameraTracks, deleted: &[u32]) -> Data {
+    fn new(t: &CameraTracks, deleted: &[u32]) -> Result<Data, SolveError> {
+        validate_tracks(t)?;
+        if deleted.len() > MAX_SOLVE_TRACKS {
+            return err("too many deleted camera track ids");
+        }
         let n = t.frames as usize;
         let c = [t.size[0] * 0.5, t.size[1] * 0.5];
         let del: HashSet<u32> = deleted.iter().copied().collect();
         let mut tracks = vec![];
-        let mut by_frame = vec![vec![]; n];
+        let mut by_frame = Vec::new();
+        by_frame.try_reserve_exact(n).map_err(|_| SolveError("not enough memory for camera track frames".into()))?;
+        by_frame.resize_with(n, Vec::new);
         for tr in t.tracks.iter().filter(|tr| !del.contains(&tr.id) && tr.pts.len() >= 3) {
             let ti = tracks.len() as u32;
             let pts: Vec<[f64; 2]> = tr.pts.iter().map(|p| [p[0] as f64 - c[0], p[1] as f64 - c[1]]).collect();
@@ -60,7 +101,7 @@ impl Data {
             tracks.push((tr.id, tr.start as usize, pts));
         }
         let noise = (0.5 * t.factor).max(0.5);
-        Data { n, w: t.size[0], tracks, by_frame, noise_bits: std::sync::atomic::AtomicU64::new(noise.to_bits()) }
+        Ok(Data { n, w: t.size[0], tracks, by_frame, noise_bits: std::sync::atomic::AtomicU64::new(noise.to_bits()) })
     }
     fn at(&self, ti: u32, k: usize) -> Option<[f64; 2]> {
         let (_, s, p) = &self.tracks[ti as usize];
@@ -174,10 +215,10 @@ impl Recon {
     }
 
     /// Bundle-adjust the cameras of `frames` (the first stays fixed) and their points.
-    fn adjust(&mut self, d: &Data, frames: &[usize], cfg: &Cfg, focal: FocalMode, iters: usize) -> f64 {
+    fn adjust(&mut self, d: &Data, frames: &[usize], cfg: &Cfg, focal: FocalMode, iters: usize) -> Result<f64, SolveError> {
         let (mut cams, mut pts, obs, ids) = self.observations(d, frames);
         if obs.is_empty() {
-            return f64::INFINITY;
+            return Ok(f64::INFINITY);
         }
         let mut fixed = vec![false; cams.len()];
         fixed[0] = true;
@@ -186,14 +227,14 @@ impl Recon {
             &mut pts,
             &obs,
             &BaOpts { focal, fix_points: false, fix_centers: cfg.kind == Kind::Tripod, fixed, huber: d.huber(), max_iter: iters, distortion: cfg.distortion },
-        );
+        )?;
         for (k, c) in frames.iter().zip(&cams) {
             self.cams.insert(*k, *c);
         }
         for (ti, x) in ids.iter().zip(&pts) {
             self.pts.insert(*ti, *x);
         }
-        rep.cost
+        Ok(rep.cost)
     }
 
     /// Mark observations above the inlier threshold as outliers; drop points left with fewer
@@ -302,8 +343,12 @@ impl Recon {
                 break;
             }
             let mut cams = vec![start];
-            bundle::adjust(&mut cams, &mut pts.clone(), &obs, &opts(d.inlier_thr() * 4.0));
-            bundle::adjust(&mut cams, &mut pts.clone(), &obs, &opts(d.huber()));
+            if bundle::adjust(&mut cams, &mut pts.clone(), &obs, &opts(d.inlier_thr() * 4.0)).is_err() {
+                return false;
+            }
+            if bundle::adjust(&mut cams, &mut pts.clone(), &obs, &opts(d.huber())).is_err() {
+                return false;
+            }
             let inl = obs.iter().filter(|o| bundle::residual(&cams[0], pts[o.pt as usize], o.uv).is_some_and(|r| r[0] * r[0] + r[1] * r[1] <= thr2)).count();
             if best.as_ref().is_none_or(|b| inl > b.0) {
                 best = Some((inl, cams[0]));
@@ -317,7 +362,9 @@ impl Recon {
         let keep: Vec<BaObs> =
             obs.iter().filter(|o| bundle::residual(&cam, pts[o.pt as usize], o.uv).is_some_and(|r| r[0] * r[0] + r[1] * r[1] <= thr2)).copied().collect();
         let mut cams = vec![cam];
-        bundle::adjust(&mut cams, &mut pts.clone(), &keep, &opts(d.huber()));
+        if bundle::adjust(&mut cams, &mut pts.clone(), &keep, &opts(d.huber())).is_err() {
+            return false;
+        }
         for o in &obs {
             let ok = bundle::residual(&cams[0], pts[o.pt as usize], o.uv).is_some_and(|r| r[0] * r[0] + r[1] * r[1] <= thr2);
             if !ok {
@@ -407,15 +454,58 @@ fn predict(r: &Recon, k: usize) -> Option<BaCam> {
     }
 }
 
-/// Shared tracks of frames `a` and `b`: (track index, pixels in a, pixels in b).
-fn shared(d: &Data, a: usize, b: usize) -> Vec<(u32, [f64; 2], [f64; 2])> {
+/// A shared track's index and pixel positions in the two frames.
+type SharedTrack = (u32, [f64; 2], [f64; 2]);
+
+/// Shared tracks of frames `a` and `b`, in the first frame's observation order.
+fn shared(d: &Data, a: usize, b: usize) -> Vec<SharedTrack> {
     d.by_frame[a].iter().filter_map(|(ti, p)| d.at(*ti, b).map(|q| (*ti, *p, q))).collect()
 }
 
-/// Two-view initialisations of frames `a`, `b` at focal length `f`: the second camera and the
-/// triangulated points (the first camera is the identity).
-fn init_pair(d: &Data, a: usize, b: usize, f: f64, use_e: bool, use_h: bool) -> Vec<(Pose, HashMap<u32, V3>)> {
-    let sh = shared(d, a, b);
+struct InitialPair {
+    tracks: Vec<SharedTrack>,
+    essential_seed: u64,
+    homography: Option<Fit>,
+}
+
+fn fit_initial_homography(tracks: &[SharedTrack], threshold: f64, seed: u64) -> Option<Fit> {
+    let (src, dst): (Vec<_>, Vec<_>) = tracks.iter().map(|s| (s.1, s.2)).unzip();
+    ransac(Model::Homography, &src, &dst, threshold, 500, seed)
+}
+
+/// Prepare the initial pairs shared by the focal probes and the final general solve. The
+/// homography and its inliers are fit in pixels, before normalizing for any trial focal length.
+fn prepare_initial_pairs(
+    d: &Data,
+    kfs: &[usize],
+    method: SolveMethod,
+    cancel: Option<&AtomicBool>,
+    mut fit: impl FnMut(&[SharedTrack], f64, u64) -> Option<Fit>,
+) -> Result<Vec<InitialPair>, SolveError> {
+    let Some((&a, later)) = kfs.split_first() else { return Ok(vec![]) };
+    let mut pairs = Vec::new();
+    for &b in later.iter().take(5) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return err("cancelled");
+        }
+        let tracks = shared(d, a, b);
+        let homography = if matches!(method, SolveMethod::Auto | SolveMethod::MostlyFlat) && tracks.len() >= 12 {
+            fit(&tracks, 2.0 * d.noise(), (a * 31 + b) as u64)
+        } else {
+            None
+        };
+        pairs.push(InitialPair { tracks, essential_seed: (a * 7919 + b) as u64, homography });
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return err("cancelled");
+    }
+    Ok(pairs)
+}
+
+/// Two-view initialisations of `pair` at focal length `f`: the second camera and the triangulated
+/// points (the first camera is the identity).
+fn init_pair(d: &Data, pair: &InitialPair, f: f64, use_e: bool, use_h: bool) -> Vec<(Pose, HashMap<u32, V3>)> {
+    let sh = &pair.tracks;
     if sh.len() < 12 {
         return vec![];
     }
@@ -423,23 +513,20 @@ fn init_pair(d: &Data, a: usize, b: usize, f: f64, use_e: bool, use_h: bool) -> 
     let x2: Vec<[f64; 2]> = sh.iter().map(|s| [s.2[0] / f, s.2[1] / f]).collect();
     let thr = 2.0 * d.noise() / f;
     let mut cands: Vec<Pose> = vec![];
-    if use_e && let Some((e, inl)) = geometry::ransac_essential(&x1, &x2, thr, 400, (a * 7919 + b) as u64) {
+    if use_e && let Some((e, inl)) = geometry::ransac_essential(&x1, &x2, thr, 400, pair.essential_seed) {
         let (p1, p2): (Vec<[f64; 2]>, Vec<[f64; 2]>) = (0..x1.len()).filter(|i| inl[*i]).map(|i| (x1[i], x2[i])).unzip();
         if let Some((pose, _)) = geometry::select_pose(&geometry::decompose_essential(&e), &p1, &p2) {
             cands.push(pose);
         }
     }
-    if use_h {
-        let (s1, s2): (Vec<[f64; 2]>, Vec<[f64; 2]>) = sh.iter().map(|s| (s.1, s.2)).unzip();
-        if let Some(fit) = ransac(Model::Homography, &s1, &s2, 2.0 * d.noise(), 500, (a * 31 + b) as u64) {
-            let h = fit.h.0;
-            // Normalised: K⁻¹ H K with K = diag(f, f, 1).
-            let hn = [[h[0][0], h[0][1], h[0][2] / f], [h[1][0], h[1][1], h[1][2] / f], [h[2][0] * f, h[2][1] * f, h[2][2]]];
-            let (p1, p2): (Vec<[f64; 2]>, Vec<[f64; 2]>) = (0..x1.len()).filter(|i| fit.inliers[*i]).map(|i| (x1[i], x2[i])).unzip();
-            for (r, td, _) in geometry::decompose_homography(&hn, &p1, &p2) {
-                if norm(td) > 1e-6 {
-                    cands.push(Pose::from_rt(r, normalize(td)));
-                }
+    if use_h && let Some(fit) = &pair.homography {
+        let h = fit.h.0;
+        // Normalised: K⁻¹ H K with K = diag(f, f, 1).
+        let hn = [[h[0][0], h[0][1], h[0][2] / f], [h[1][0], h[1][1], h[1][2] / f], [h[2][0] * f, h[2][1] * f, h[2][2]]];
+        let (p1, p2): (Vec<[f64; 2]>, Vec<[f64; 2]>) = (0..x1.len()).filter(|i| fit.inliers[*i]).map(|i| (x1[i], x2[i])).unzip();
+        for (r, td, _) in geometry::decompose_homography(&hn, &p1, &p2) {
+            if norm(td) > 1e-6 {
+                cands.push(Pose::from_rt(r, normalize(td)));
             }
         }
     }
@@ -471,10 +558,11 @@ fn grow(d: &Data, kfs: &[usize], j: usize, init: &(Pose, HashMap<u32, V3>), f: f
     r.pts = init.1.clone();
     let inner = |r: &mut Recon, frames: &[usize]| {
         let focal = if cfg.per_frame_f && frames.len() > 2 { FocalMode::PerCamera(F_PRIOR) } else { FocalMode::Fixed };
-        r.adjust(d, frames, cfg, focal, 10);
+        r.adjust(d, frames, cfg, focal, 10)?;
         r.reject(d);
+        Ok::<(), SolveError>(())
     };
-    inner(&mut r, &[a, b]);
+    inner(&mut r, &[a, b]).ok()?;
     let order: Vec<usize> = kfs[1..j].iter().chain(&kfs[j + 1..]).copied().collect();
     let mut done = 0;
     for k in order {
@@ -491,11 +579,11 @@ fn grow(d: &Data, kfs: &[usize], j: usize, init: &(Pose, HashMap<u32, V3>), f: f
         done += 1;
         let frames: Vec<usize> = r.cams.keys().copied().collect();
         if done % 3 == 0 || frames.len() <= 6 {
-            inner(&mut r, &frames);
+            inner(&mut r, &frames).ok()?;
         }
     }
     let frames: Vec<usize> = r.cams.keys().copied().collect();
-    inner(&mut r, &frames);
+    inner(&mut r, &frames).ok()?;
     (r.cams.len() >= 2 && r.pts.len() >= 8).then_some(r)
 }
 
@@ -531,10 +619,10 @@ fn grow_tripod(d: &Data, kfs: &[usize], f: f64, cfg: &Cfg, cancel: Option<&Atomi
     r.triangulate(d, Kind::Tripod, 0.0, 20.0);
     let frames: Vec<usize> = r.cams.keys().copied().collect();
     let focal = if cfg.per_frame_f && frames.len() > 2 { FocalMode::PerCamera(F_PRIOR) } else { FocalMode::Fixed };
-    r.adjust(d, &frames, cfg, focal, 15);
+    r.adjust(d, &frames, cfg, focal, 15).ok()?;
     r.reject(d);
     r.triangulate(d, Kind::Tripod, 0.0, 1.0);
-    r.adjust(d, &frames, cfg, focal, 15);
+    r.adjust(d, &frames, cfg, focal, 15).ok()?;
     (r.cams.len() >= 2 && r.pts.len() >= 8).then_some(r)
 }
 
@@ -551,16 +639,11 @@ struct Attempt {
 
 /// Choose the initial pair: the first keyframe and the later keyframe (among the next few)
 /// that keeps the most points while having enough parallax.
-fn best_init(d: &Data, kfs: &[usize], f: f64, method: SolveMethod) -> Option<(usize, (Pose, HashMap<u32, V3>), bool)> {
-    let (use_e, use_h) = match method {
-        SolveMethod::Typical => (true, false),
-        SolveMethod::MostlyFlat => (false, true),
-        _ => (true, true),
-    };
+fn best_init(d: &Data, pairs: &[InitialPair], f: f64, method: SolveMethod) -> Option<(usize, (Pose, HashMap<u32, V3>), bool)> {
     let mut best: Option<(f64, usize, (Pose, HashMap<u32, V3>), bool)> = None;
-    for j in 1..kfs.len().min(6) {
-        let cands = init_pair(d, kfs[0], kfs[j], f, use_e, false);
-        let hc = if use_h { init_pair(d, kfs[0], kfs[j], f, false, true) } else { vec![] };
+    for (i, pair) in pairs.iter().enumerate() {
+        let cands = if method != SolveMethod::MostlyFlat { init_pair(d, pair, f, true, false) } else { vec![] };
+        let hc = if pair.homography.is_some() { init_pair(d, pair, f, false, true) } else { vec![] };
         for (c, is_h) in cands.into_iter().map(|c| (c, false)).chain(hc.into_iter().map(|c| (c, true))) {
             // Score: points × median triangulation angle (capped).
             let mut ang: Vec<f64> = c.1.values().map(|x| geometry::ray_angle([0.0; 3], c.0.c, *x).to_degrees()).collect();
@@ -568,7 +651,7 @@ fn best_init(d: &Data, kfs: &[usize], f: f64, method: SolveMethod) -> Option<(us
             let med = ang.get(ang.len() / 2).copied().unwrap_or(0.0);
             let score = c.1.len() as f64 * med.min(4.0);
             if best.as_ref().is_none_or(|b| score > b.0) {
-                best = Some((score, j, c, is_h));
+                best = Some((score, i + 1, c, is_h));
             }
         }
     }
@@ -576,11 +659,12 @@ fn best_init(d: &Data, kfs: &[usize], f: f64, method: SolveMethod) -> Option<(us
 }
 
 /// All initial candidates for the pair chosen by [`best_init`] (E and H decompositions).
-fn init_candidates(d: &Data, kfs: &[usize], f: f64, method: SolveMethod) -> Vec<(usize, (Pose, HashMap<u32, V3>), bool)> {
-    let Some((j, first, is_h)) = best_init(d, kfs, f, method) else { return vec![] };
+fn init_candidates(d: &Data, pairs: &[InitialPair], f: f64, method: SolveMethod) -> Vec<(usize, (Pose, HashMap<u32, V3>), bool)> {
+    let Some((j, first, is_h)) = best_init(d, pairs, f, method) else { return vec![] };
     let mut out = vec![(j, first, is_h)];
-    if matches!(method, SolveMethod::Auto | SolveMethod::MostlyFlat) {
-        for c in init_pair(d, kfs[0], kfs[j], f, false, true) {
+    let pair = &pairs[j - 1];
+    if pair.homography.is_some() {
+        for c in init_pair(d, pair, f, false, true) {
             if out.iter().all(|o| norm(log_rot(&mm(&o.1.0.r, &mt(&c.0.r)))) > 1e-3 || norm(sub(o.1.0.c, c.0.c)) > 1e-3) {
                 out.push((j, c, true));
             }
@@ -590,8 +674,8 @@ fn init_candidates(d: &Data, kfs: &[usize], f: f64, method: SolveMethod) -> Vec<
 }
 
 /// A general (translating camera) reconstruction of keyframes `kfs` at focal length `f`.
-fn general(d: &Data, kfs: &[usize], f: f64, method: SolveMethod, cfg: &Cfg, cancel: Option<&AtomicBool>) -> Option<Attempt> {
-    let cands = init_candidates(d, kfs, f, method);
+fn general(d: &Data, kfs: &[usize], pairs: &[InitialPair], f: f64, method: SolveMethod, cfg: &Cfg, cancel: Option<&AtomicBool>) -> Option<Attempt> {
+    let cands = init_candidates(d, pairs, f, method);
     let res: Vec<Attempt> = cands
         .par_iter()
         .filter_map(|(j, init, is_h)| {
@@ -674,7 +758,7 @@ fn undistorted(tracks: &CameraTracks, dist: &Distortion) -> CameraTracks {
 /// Solve the camera of a tracked clip.
 pub fn solve(tracks: &CameraTracks, s: &SolveSettings, cancel: Option<&AtomicBool>) -> Result<CameraSolve, SolveError> {
     if !s.lens_distortion {
-        let c = solve_core(tracks, s, cancel)?;
+        let c = solve_core(tracks, s, cancel, fit_initial_homography)?;
         return finish(&c.d, tracks, s, c.r, c.method, c.kind);
     }
     // Lens distortion: solve, adjust (k1, k2) jointly on the raw tracks, then solve again on
@@ -683,8 +767,8 @@ pub fn solve(tracks: &CameraTracks, s: &SolveSettings, cancel: Option<&AtomicBoo
     let mut out = None;
     for pass in 0..2 {
         let und = (pass > 0).then(|| undistorted(tracks, &dist));
-        let c = solve_core(und.as_ref().unwrap_or(tracks), s, cancel)?;
-        let d = Data::new(tracks, &s.deleted);
+        let c = solve_core(und.as_ref().unwrap_or(tracks), s, cancel, fit_initial_homography)?;
+        let d = Data::new(tracks, &s.deleted)?;
         d.set_noise(c.d.noise());
         let mut r = c.r;
         for cam in r.cams.values_mut() {
@@ -699,10 +783,10 @@ pub fn solve(tracks: &CameraTracks, s: &SolveSettings, cancel: Option<&AtomicBoo
         // The pinhole solve's outliers include the distorted frame edges: start from all
         // observations (the Huber loss keeps real outliers in check), then reject again.
         r.outliers.clear();
-        r.adjust(&d, &frames, &cfg, c.focal, 30);
+        r.adjust(&d, &frames, &cfg, c.focal, 30)?;
         r.outliers.clear();
         r.reject(&d);
-        r.adjust(&d, &frames, &cfg, c.focal, 30);
+        r.adjust(&d, &frames, &cfg, c.focal, 30)?;
         dist = r.cams[&frames[0]].dist;
         for cam in r.cams.values_mut() {
             cam.dist = dist;
@@ -741,8 +825,13 @@ pub fn solve(tracks: &CameraTracks, s: &SolveSettings, cancel: Option<&AtomicBoo
     out.ok_or_else(|| SolveError("the camera could not be solved".into()))
 }
 
-fn solve_core(tracks: &CameraTracks, s: &SolveSettings, cancel: Option<&AtomicBool>) -> Result<Core, SolveError> {
-    let d = Data::new(tracks, &s.deleted);
+fn solve_core(
+    tracks: &CameraTracks,
+    s: &SolveSettings,
+    cancel: Option<&AtomicBool>,
+    fit: impl FnMut(&[SharedTrack], f64, u64) -> Option<Fit>,
+) -> Result<Core, SolveError> {
+    let d = Data::new(tracks, &s.deleted)?;
     if d.n < 2 {
         return err("the clip must be at least two frames long");
     }
@@ -768,16 +857,18 @@ fn solve_core(tracks: &CameraTracks, s: &SolveSettings, cancel: Option<&AtomicBo
     };
     let mut results: Vec<(Attempt, f64)> = vec![];
     if try_general {
+        // The abbreviated and full general solves start from the same first six keyframes.
+        let pairs = prepare_initial_pairs(&d, &kfs, s.method, cancel, fit)?;
         let f = match fixed_f {
             Some(f) => f,
-            None => {
-                search_focal(d.w, &|f| general(&d, &mini, f, s.method, &Cfg { per_frame_f: variable, ..gcfg }, cancel).map(|a| a.err).unwrap_or(f64::INFINITY))
-            }
+            None => search_focal(d.w, &|f| {
+                general(&d, &mini, &pairs, f, s.method, &Cfg { per_frame_f: variable, ..gcfg }, cancel).map(|a| a.err).unwrap_or(f64::INFINITY)
+            }),
         };
         if cancelled() {
             return err("cancelled");
         }
-        if let Some(a) = general(&d, &kfs, f, s.method, &Cfg { per_frame_f: variable, ..gcfg }, cancel) {
+        if let Some(a) = general(&d, &kfs, &pairs, f, s.method, &Cfg { per_frame_f: variable, ..gcfg }, cancel) {
             results.push((a, f));
         }
     }
@@ -848,7 +939,7 @@ fn solve_core(tracks: &CameraTracks, s: &SolveSettings, cancel: Option<&AtomicBo
     lap("tripod");
     // Keyframes: adjust with the focal length free, reject, re-triangulate, adjust again.
     let kf_frames: Vec<usize> = r.cams.keys().copied().collect();
-    r.adjust(&d, &kf_frames, &cfg, focal, 40);
+    r.adjust(&d, &kf_frames, &cfg, focal, 40)?;
     r.reject(&d);
     // Re-estimate the tracking noise from the inlier residuals (robustly, from their median:
     // for 2D Gaussian noise of deviation σ the median distance is 1.1774 σ), then tighten the
@@ -876,15 +967,18 @@ fn solve_core(tracks: &CameraTracks, s: &SolveSettings, cancel: Option<&AtomicBo
         r.reject(&d);
     }
     r.triangulate(&d, kind, 1.0, 1.0);
-    r.adjust(&d, &kf_frames, &cfg, focal, 40);
+    r.adjust(&d, &kf_frames, &cfg, focal, 40)?;
     r.reject(&d);
-    r.adjust(&d, &kf_frames, &cfg, focal, 20);
+    r.adjust(&d, &kf_frames, &cfg, focal, 20)?;
     if cancelled() {
         return err("cancelled");
     }
     lap("keyframe adjustment");
     // Every other frame: resect from the points (nearest registered camera first).
-    let mut todo: Vec<usize> = (0..d.n).filter(|k| !r.cams.contains_key(k)).collect();
+    // A frame seeing fewer than six reconstructed points cannot be resected (`register`): it is
+    // skipped before the reconstruction is copied for it.
+    let mut todo: Vec<usize> =
+        (0..d.n).filter(|k| !r.cams.contains_key(k) && d.by_frame[*k].iter().filter(|(ti, _)| r.pts.contains_key(ti)).nth(5).is_some()).collect();
     todo.sort_by_key(|k| r.cams.keys().map(|c| c.abs_diff(*k)).min().unwrap_or(usize::MAX));
     let base = r.clone();
     let resected: Vec<(usize, Option<BaCam>)> = todo
@@ -910,7 +1004,7 @@ fn solve_core(tracks: &CameraTracks, s: &SolveSettings, cancel: Option<&AtomicBo
     let all: Vec<usize> = r.cams.keys().copied().collect();
     r.reject(&d);
     if all.len() <= 160 {
-        r.adjust(&d, &all, &cfg, focal, 25);
+        r.adjust(&d, &all, &cfg, focal, 25)?;
         r.reject(&d);
     } else {
         // Points only (cameras fixed) would be cheap but the keyframe solution is already
@@ -1051,4 +1145,115 @@ fn finish(d: &Data, tracks: &CameraTracks, s: &SolveSettings, r: Recon, method: 
         ground: None,
         distortion: None,
     })
+}
+
+#[cfg(test)]
+mod initial_pair_tests {
+    use super::*;
+    use crate::camtrack::Track2D;
+
+    /// Thirty points on a wall, seen by a camera moving sideways with a small turn.
+    fn wall_tracks() -> CameraTracks {
+        let size = [1280.0, 720.0];
+        let tracks = (0..30)
+            .map(|id| {
+                let point = [f64::from(id % 6) * 0.6 - 1.5, f64::from(id / 6) * 0.4 - 0.8, 8.0];
+                let pts = (0..8)
+                    .map(|frame| {
+                        let t = f64::from(frame);
+                        let pose = Pose::from_rt(rodrigues([0.0, 0.015 * t, 0.0]), [-0.28 * t, 0.0, 0.0]);
+                        let p = pose.to_cam(point);
+                        [(size[0] * 0.5 + 1050.0 * p[0] / p[2]) as f32, (size[1] * 0.5 + 1050.0 * p[1] / p[2]) as f32]
+                    })
+                    .collect();
+                Track2D { id, start: 0, pts }
+            })
+            .collect();
+        CameraTracks { version: 1, size, start: 0.0, frame_duration: 1.0 / 30.0, frames: 8, factor: 1.0, detailed: false, tracks }
+    }
+
+    #[test]
+    fn focal_trials_reuse_one_homography_fit_per_initial_pair() {
+        let d = Data::new(&wall_tracks(), &[]).unwrap();
+        let kfs = [1, 2, 3, 4, 5, 6, 7];
+        for method in [SolveMethod::Auto, SolveMethod::MostlyFlat] {
+            let mut seeds = Vec::new();
+            let shared = prepare_initial_pairs(&d, &kfs, method, None, |tracks, threshold, seed| {
+                seeds.push(seed);
+                fit_initial_homography(tracks, threshold, seed)
+            })
+            .unwrap();
+            assert!(shared.iter().all(|pair| pair.homography.as_ref().is_some_and(|fit| fit.inlier_count() == pair.tracks.len())));
+            for f in [850.0, 1050.0, 1300.0, 1050.0] {
+                // An uncached solve would fit the same pixels again for each probe and the final pass.
+                let refitted = prepare_initial_pairs(&d, &kfs, method, None, fit_initial_homography).unwrap();
+                let want = init_candidates(&d, &refitted, f, method);
+                let got = init_candidates(&d, &shared, f, method);
+                if f == 1050.0 {
+                    assert!(!got.is_empty(), "the translated wall must have valid pose candidates at its true focal length");
+                }
+                assert_eq!(got.len(), want.len());
+                for ((j, (pose, points), is_h), (old_j, (old_pose, old_points), old_is_h)) in got.iter().zip(want.iter()) {
+                    assert_eq!((j, is_h), (old_j, old_is_h));
+                    assert_eq!((pose.r, pose.c), (old_pose.r, old_pose.c));
+                    assert_eq!(points, old_points);
+                }
+            }
+            assert_eq!(seeds, [33, 34, 35, 36, 37]);
+        }
+    }
+
+    #[test]
+    fn solve_with_unknown_focal_length_fits_each_initial_pair_once() {
+        let tracks = wall_tracks();
+        let settings = SolveSettings { shot: ShotType::FixedAngle, method: SolveMethod::MostlyFlat, ..SolveSettings::default() };
+        let d = Data::new(&tracks, &settings.deleted).unwrap();
+        let kfs = keyframes(&d);
+        assert!(kfs.len() >= 3, "the solve must try multiple pairs");
+        let first = kfs[0];
+        let expected: Vec<u64> = kfs.iter().skip(1).take(5).map(|&later| (first * 31 + later) as u64).collect();
+        let mut seeds = Vec::new();
+        let core = solve_core(&tracks, &settings, None, |points, threshold, seed| {
+            seeds.push(seed);
+            fit_initial_homography(points, threshold, seed)
+        })
+        .unwrap();
+        let solved = finish(&core.d, &tracks, &settings, core.r, core.method, core.kind).unwrap();
+        assert_eq!(seeds, expected, "the focal trials and final solve must share the same pixel-space fits");
+        assert_eq!(solved.method_used, SolveMethod::MostlyFlat);
+        assert!(solved.frames.iter().filter(|frame| frame.solved).count() >= kfs.len());
+        assert!(solved.average_error < 0.1, "{} px", solved.average_error);
+    }
+
+    #[test]
+    fn essential_only_and_sparse_pairs_skip_homography_fits() {
+        let mut tracks = wall_tracks();
+        let d = Data::new(&tracks, &[]).unwrap();
+        let unused = |_: &[SharedTrack], _: f64, _: u64| -> Option<Fit> { panic!("a homography fit should not run") };
+        let typical = prepare_initial_pairs(&d, &[0, 1, 2], SolveMethod::Typical, None, unused).unwrap();
+        assert_eq!(typical.len(), 2);
+        assert!(typical.iter().all(|pair| pair.homography.is_none() && pair.tracks.len() == 30));
+
+        tracks.tracks.truncate(11);
+        let sparse = Data::new(&tracks, &[]).unwrap();
+        let pairs = prepare_initial_pairs(&sparse, &[0, 1, 2], SolveMethod::Auto, None, unused).unwrap();
+        assert!(init_candidates(&sparse, &pairs, 1050.0, SolveMethod::Auto).is_empty());
+    }
+
+    #[test]
+    fn failed_fits_and_cancellation_stop_initial_pair_work() {
+        let d = Data::new(&wall_tracks(), &[]).unwrap();
+        let failed = prepare_initial_pairs(&d, &[0, 1, 2], SolveMethod::MostlyFlat, None, |_, _, _| None).unwrap();
+        assert!(init_candidates(&d, &failed, 1050.0, SolveMethod::MostlyFlat).is_empty());
+
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0;
+        let result = prepare_initial_pairs(&d, &[0, 1, 2], SolveMethod::Auto, Some(&cancel), |_, _, _| {
+            calls += 1;
+            cancel.store(true, Ordering::Relaxed);
+            None
+        });
+        assert!(matches!(result, Err(e) if e.0 == "cancelled"));
+        assert_eq!(calls, 1);
+    }
 }

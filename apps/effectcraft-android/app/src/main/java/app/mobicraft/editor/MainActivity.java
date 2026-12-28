@@ -2,30 +2,42 @@ package app.mobicraft.editor;
 
 import android.app.AlertDialog;
 import android.app.NativeActivity;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageInstaller;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.text.InputType;
 import android.util.Log;
+import android.view.SurfaceHolder;
 import android.view.WindowManager;
 import android.webkit.MimeTypeMap;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -46,6 +58,54 @@ public class MainActivity extends NativeActivity {
     private static final int REQ_MEDIA = 4712;
     private static final int REQ_AUDIO = 4713;
     private static final int REQ_ANY = 4714;
+
+    /**
+     * Android asks for a redraw when the window opens, turns or comes back, and keeps what was on
+     * screen (the starting picture, or the last frame while turning) until it is told that the new
+     * one is there. The answer waits for a real frame, so no black screen shows in between.
+     */
+    private final Handler main = new Handler(Looper.getMainLooper());
+    /** The last file copied into the gallery, and where it is there. */
+    private volatile Uri savedUri;
+    private volatile String savedPath;
+    private Runnable waiting;
+    private boolean started;
+
+    @Override
+    public void surfaceRedrawNeededAsync(SurfaceHolder holder, Runnable drawn) {
+        finishRedraw();
+        waiting = drawn;
+        surfaceRedrawNeeded(holder);
+        final Runnable mine = drawn;
+        // Never hold the screen for long, whatever happens.
+        main.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (waiting == mine) {
+                    finishRedraw();
+                }
+            }
+        }, started ? 800 : 8000);
+    }
+
+    /** Called from native code on any thread: a frame of the window's present size is on screen. */
+    public void frameReady() {
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                started = true;
+                finishRedraw();
+            }
+        });
+    }
+
+    private void finishRedraw() {
+        Runnable drawn = waiting;
+        waiting = null;
+        if (drawn != null) {
+            drawn.run();
+        }
+    }
 
     /** Called from native code on any thread. {@code kind}: "media" (gallery) or "audio" (files). */
     public void pickMedia(final String kind) {
@@ -108,6 +168,149 @@ public class MainActivity extends NativeActivity {
         field.requestFocus();
     }
 
+    /**
+     * Called from native code: fetch {@code url} into the file {@code path}. It grows as
+     * {@code path.part} and gets its name when it is whole; {@code path.error} says what went wrong.
+     */
+    public void download(final String url, final String path) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                File part = new File(path + ".part");
+                try {
+                    fetch(url, part);
+                    if (!part.renameTo(new File(path))) {
+                        throw new Exception("could not keep the file");
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "download: " + e);
+                    part.delete();
+                    say(new File(path + ".error"), e instanceof java.net.UnknownHostException ? "No internet connection" : String.valueOf(e.getMessage()));
+                }
+            }
+        }).start();
+    }
+
+    private static void fetch(String url, File to) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        try {
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(30000);
+            c.setUseCaches(false);
+            if (c.getResponseCode() != 200) {
+                throw new Exception("The server answered " + c.getResponseCode());
+            }
+            pour(c.getInputStream(), new FileOutputStream(to));
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    private static void pour(InputStream in, OutputStream os) throws Exception {
+        try {
+            byte[] buf = new byte[1 << 16];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                os.write(buf, 0, n);
+            }
+        } finally {
+            in.close();
+            os.close();
+        }
+    }
+
+    private static void say(File file, String text) {
+        try {
+            pour(new ByteArrayInputStream(text.getBytes("UTF-8")), new FileOutputStream(file));
+        } catch (Exception e) {
+            Log.e(TAG, "could not write " + file + ": " + e);
+        }
+    }
+
+    /**
+     * Called from native code: hand the APK at {@code path} to Android's installer, which asks the
+     * person and only takes an APK signed with this app's own key. {@code answer} is the file that
+     * says why it did not work ("allow": Android first wants its setting for this app switched on,
+     * and that page is open now).
+     */
+    public void installUpdate(final String path, final String answer) {
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            say(new File(answer), "allow");
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+                    } catch (Exception e) {
+                        Log.e(TAG, "install setting: " + e);
+                    }
+                }
+            });
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    install(new File(path), new File(answer));
+                } catch (Exception e) {
+                    Log.e(TAG, "install: " + e);
+                    say(new File(answer), String.valueOf(e.getMessage()));
+                }
+            }
+        }).start();
+    }
+
+    private void install(File apk, final File answer) throws Exception {
+        final String action = getPackageName() + ".UPDATE";
+        final BroadcastReceiver heard = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+                if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                    startActivity((Intent) intent.getParcelableExtra(Intent.EXTRA_INTENT));
+                    return;
+                }
+                unregisterReceiver(this);
+                if (status != PackageInstaller.STATUS_SUCCESS) {
+                    boolean stopped = status == PackageInstaller.STATUS_FAILURE_ABORTED;
+                    say(answer, stopped ? "cancelled" : String.valueOf(intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)));
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter(action);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(heard, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(heard, filter);
+        }
+        PackageInstaller installer = getPackageManager().getPackageInstaller();
+        PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+        params.setAppPackageName(getPackageName());
+        params.setSize(apk.length());
+        PackageInstaller.Session session = installer.openSession(installer.createSession(params));
+        try {
+            OutputStream os = session.openWrite("app", 0, apk.length());
+            FileInputStream in = new FileInputStream(apk);
+            try {
+                byte[] buf = new byte[1 << 16];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    os.write(buf, 0, n);
+                }
+                session.fsync(os);
+            } finally {
+                in.close();
+                os.close();
+            }
+            // The installer adds its answer to the intent, so it has to be a mutable one.
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
+            session.commit(PendingIntent.getBroadcast(this, 0, new Intent(action).setPackage(getPackageName()), flags).getIntentSender());
+        } finally {
+            session.close();
+        }
+    }
+
     private void writeText(String answer) {
         write("text", answer);
     }
@@ -124,18 +327,63 @@ public class MainActivity extends NativeActivity {
                     Log.e(TAG, "gallery: " + e);
                     said = "Could not save to the gallery. The file is in the app's folder.";
                 }
-                final String message = said;
-                runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
-                    }
-                });
+                toast(said);
             }
         }).start();
     }
 
-    private String toGallery(File file) throws Exception {
+    /** Called from native code: offer an export to another app, from its copy in the gallery. */
+    public void share(final String path, String unused) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (!path.equals(savedPath)) {
+                        toGallery(new File(path));
+                    }
+                    final Intent send = new Intent(Intent.ACTION_SEND);
+                    send.setType(getContentResolver().getType(savedUri));
+                    send.putExtra(Intent.EXTRA_STREAM, savedUri);
+                    send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            startActivity(Intent.createChooser(send, null));
+                        }
+                    });
+                } catch (Exception e) {
+                    Log.e(TAG, "share: " + e);
+                    toast("Could not share this file.");
+                }
+            }
+        }).start();
+    }
+
+    /** Called from native code: "1" keeps the screen on, anything else lets it go dark again. */
+    public void keepAwake(final String on, String unused) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if ("1".equals(on)) {
+                    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                } else {
+                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
+            }
+        });
+    }
+
+    private void toast(final String message) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    /** Copies a file into the gallery and returns the folder it is in. One copy at a time. */
+    private synchronized String toGallery(File file) throws Exception {
         if (Build.VERSION.SDK_INT < 29) {
             throw new Exception("needs Android 10");
         }
@@ -194,6 +442,8 @@ public class MainActivity extends NativeActivity {
         v.clear();
         v.put(MediaStore.MediaColumns.IS_PENDING, 0);
         cr.update(uri, v, null, null);
+        savedUri = uri;
+        savedPath = file.getPath();
         return folder;
     }
 
@@ -314,20 +564,7 @@ public class MainActivity extends NativeActivity {
         if (in == null) {
             return null;
         }
-        try {
-            OutputStream os = new FileOutputStream(dst);
-            try {
-                byte[] buf = new byte[1 << 16];
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    os.write(buf, 0, n);
-                }
-            } finally {
-                os.close();
-            }
-        } finally {
-            in.close();
-        }
+        pour(in, new FileOutputStream(dst));
         return dst;
     }
 

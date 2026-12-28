@@ -71,6 +71,15 @@ impl Mode {
     pub fn combine(self, acc: f64, v: f64) -> f64 {
         let r = match self {
             Mode::Add => acc + v,
+            // Subtracting more than is selected leaves nothing, not a negative selection (After
+            // Effects 2026: a Subtract selector over unselected characters leaves their
+            // Tracking at 0, EXPORTER read-back t8).
+            // Intended for every animator property, not only Tracking: selectors combine into one
+            // selection per character for the whole animator (`render::text::animator_selection`),
+            // which then scales each of its properties, as in After Effects, where selectors
+            // belong to the animator. The read-back observed that selection through Tracking;
+            // Opacity, Position and the rest were not measured separately.
+            Mode::Subtract if acc >= 0.0 => (acc - v).max(0.0),
             Mode::Subtract => acc - v,
             Mode::Intersect => acc * v,
             Mode::Min => acc.min(v),
@@ -221,7 +230,7 @@ pub fn random_order(n: usize, seed: u64) -> Vec<usize> {
     let mut s = splitmix(seed ^ 0x5EED);
     for i in (1..n).rev() {
         s = splitmix(s);
-        let j = (s % (i as u64 + 1)) as usize;
+        let j = (s % (i as u64).saturating_add(1)) as usize;
         p.swap(i, j);
     }
     p
@@ -265,12 +274,13 @@ impl Default for Wiggly {
 
 /// Wiggly selection of unit `i` at layer time `t` seconds for dimension `dim` (0..3).
 pub fn wiggly_value(w: &Wiggly, t: f64, i: usize, dim: usize) -> f64 {
-    let ch = if w.lock_dimensions { 0 } else { dim as u64 };
+    let ch = if w.lock_dimensions { 0 } else { dim as u64 & 0xFFFF };
     let tau = t * w.wiggles_per_second + w.temporal_phase / 360.0;
     let shared = noise1(tau, w.seed, ch * 2);
     // Each unit's own channel; Spatial Phase slides the pattern along the units.
     let along = i as f64 * 0.61 + w.spatial_phase / 360.0;
-    let own = 0.5 * noise1(tau + along, w.seed ^ 0xA5A5, ch * 2 + 1) + 0.5 * noise1(tau * 1.37 + along * 1.7, w.seed ^ (i as u64 + 1).wrapping_mul(0x9E37), ch);
+    let own = 0.5 * noise1(tau + along, w.seed ^ 0xA5A5, ch * 2 + 1)
+        + 0.5 * noise1(tau * 1.37 + along * 1.7, w.seed ^ (i as u64).wrapping_add(1).wrapping_mul(0x9E37), ch);
     let c = w.correlation.clamp(0.0, 1.0);
     let v = (c * shared + (1.0 - c) * own.clamp(-1.0, 1.0)).clamp(-1.0, 1.0);
     w.min + (v + 1.0) * 0.5 * (w.max - w.min)
@@ -352,6 +362,9 @@ mod tests {
         // A lone Subtract inverts.
         assert_eq!(Mode::Subtract.combine(Mode::Subtract.initial(), 1.0), 0.0);
         assert_eq!(Mode::Subtract.combine(Mode::Subtract.initial(), 0.0), 1.0);
+        // Subtracting from what is not selected leaves 0, not a negative selection (AE t8).
+        assert_eq!(Mode::Subtract.combine(0.0, 1.0), 0.0);
+        assert_eq!(Mode::Subtract.combine(0.25, 1.0), 0.0);
         assert_eq!(Mode::from_index(5), Mode::Difference);
     }
 
@@ -392,5 +405,13 @@ mod tests {
         assert!((0..30).all(|i| wiggly_value(&pos, i as f64 * 0.3, i, 0) >= 0.0));
         // Changes over time.
         assert_ne!(wiggly_value(&w, 0.0, 1, 0), wiggly_value(&w, 0.8, 1, 0));
+    }
+
+    #[test]
+    fn wiggly_survives_extreme_unit_index_and_dimension() {
+        let w = Wiggly { seed: u64::MAX, ..Default::default() };
+        for (i, dim) in [(usize::MAX, 0), (0, usize::MAX), (usize::MAX, usize::MAX)] {
+            assert!(wiggly_value(&w, 1.0, i, dim).is_finite());
+        }
     }
 }

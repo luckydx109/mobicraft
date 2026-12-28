@@ -1,0 +1,127 @@
+name: New EffectCraft release
+
+# Every day: when EffectCraft (the PC app) has a new release, merge it, test the phone interface,
+# build the APK and open a pull request. Merging that pull request is what gives every phone the
+# update: the app reads download/version.json on main.
+#
+# Repository secrets, for a signed APK (Settings, Secrets and variables, Actions):
+#   MOBICRAFT_KEYSTORE_BASE64   the signing key file, as `base64 -w0 key.jks` prints it
+#   MOBICRAFT_KEYSTORE_PASS     its password
+# Without them the pull request has the code only.
+
+on:
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release to bring in, such as v0.28.0 (empty: the newest)"
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: effectcraft-release
+
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.look.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: look
+        env:
+          ASKED: ${{ inputs.tag }}
+        run: |
+          have="$(git log -1 --format=%s origin/upstream | sed 's/^EffectCraft //')"
+          tag="$ASKED"
+          if [ -z "$tag" ]; then
+            tag="$(git ls-remote --tags --refs https://github.com/storytold/effectcraft.git | sed -n 's#.*refs/tags/\(v[0-9.]*\)$#\1#p' | sort -V | tail -1)"
+          fi
+          case "$tag" in v[0-9]*) ;; *) echo "not a release tag: $tag"; exit 1 ;; esac
+          newest="$(printf '%s\n%s\n' "${tag#v}" "$have" | sort -V | tail -1)"
+          if [ "$newest" = "$have" ]; then
+            echo "EffectCraft $have is here already."
+          elif git ls-remote --exit-code --heads origin "effectcraft-${tag#v}" >/dev/null; then
+            echo "The pull request for $tag is open already."
+          else
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
+  bring:
+    needs: look
+    if: needs.look.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      TAG: ${{ needs.look.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Room and tools
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          sudo apt-get update -q
+          sudo apt-get install -yq libasound2-dev libxkbcommon-dev libwayland-dev
+          rustup target add aarch64-linux-android
+      - name: Merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git branch upstream origin/upstream
+          git switch -c "effectcraft-${TAG#v}"
+          code=0
+          packaging/upstream/sync.sh "$TAG" > merge.txt 2>&1 || code=$?
+          cat merge.txt
+          if [ "$code" -ne 0 ]; then
+            title="EffectCraft ${TAG#v} needs a hand to merge"
+            if [ -z "$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[].number')" ]; then
+              { echo "The daily merge stopped. Run \`packaging/upstream/sync.sh $TAG\` and solve these:"; echo; sed 's/^/    /' merge.txt | tail -40; } > body.txt
+              gh issue create --title "$title" --body-file body.txt
+            fi
+            exit 1
+          fi
+          rm merge.txt
+      - name: Test the phone interface
+        run: |
+          cargo test -p effectcraft-ui-egui --test phone
+          cargo test -p mobicraft
+      - name: Next version
+        run: |
+          now="$(sed -n 's/^version = "\(.*\)"/\1/p' apps/mobicraft/Cargo.toml | head -1)"
+          next="${now%.*}.$(( ${now##*.} + 1 ))"
+          sed -i "0,/^version = .*/s//version = \"$next\"/" apps/mobicraft/Cargo.toml
+          cargo metadata --format-version 1 >/dev/null
+          echo "NEXT=$next" >> "$GITHUB_ENV"
+      - name: APK
+        env:
+          KEY: ${{ secrets.MOBICRAFT_KEYSTORE_BASE64 }}
+          MOBICRAFT_KEYSTORE_PASS: ${{ secrets.MOBICRAFT_KEYSTORE_PASS }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "No signing key in the repository's secrets: no APK."
+            exit 0
+          fi
+          printf '%s' "$KEY" | base64 -d > "$RUNNER_TEMP/key.jks"
+          MOBICRAFT_KEYSTORE="$RUNNER_TEMP/key.jks" packaging/android/release.sh "Everything new in EffectCraft ${TAG#v}"
+          rm "$RUNNER_TEMP/key.jks"
+      - name: Pull request
+        run: |
+          git add -A apps/mobicraft/Cargo.toml Cargo.lock download
+          git commit -m "Mobicraft $NEXT with EffectCraft ${TAG#v}"
+          git push origin "effectcraft-${TAG#v}" upstream
+          title="Mobicraft $NEXT with EffectCraft ${TAG#v}"
+          if git diff --quiet HEAD~1 -- download; then
+            body="Merged and tested. There is no APK in it: the signing key is not in the repository's secrets, so build one with \`packaging/android/release.sh\` before merging."
+          else
+            body="Merged, tested, and the signed APK is in \`download/\`. Try that APK on a phone. Merging this offers the update to everyone who has Mobicraft."
+          fi
+          gh pr create --base main --title "$title" --body "$body" || gh issue create --title "$title" --body "$body Branch: \`effectcraft-${TAG#v}\`."

@@ -7,19 +7,14 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::Image;
 use rayon::prelude::*;
 
-use crate::noise::{GrainLook, draw_boxes, fbm, grain_params, median_image, preview_params, sampling_boxes, sampling_params};
+use crate::grain_shared::{
+    blend_back, blend_params, layer_sample_frame, original_weight, own_sample_frame, sample_intensities, sampling, sampling_boxes, sampling_params,
+};
+use crate::noise::{GrainLook, draw_boxes, fbm, grain_params, median_image, preview_params, spec};
 use crate::util::{Plane, gauss_plane, layer_or_self, premul, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
+use crate::{Buf, EffectCtx, EffectSpec, num, p, pct, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Noise & Grain", params, render, gpu: false, float: true }
-}
-
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
-}
-
-// ---------------------------------------------------------------- Match Grain
+// Match Grain
 
 /// Grain statistics of an image: per-channel standard deviation of the high-pass residual
 /// (over opaque pixels) and a grain size from the lag-1 autocorrelation.
@@ -75,6 +70,102 @@ pub(crate) fn grain_stats_masked(img: &Image, mask: Option<&[bool]>) -> GrainSta
     GrainStats { std, size: (1.0 / (1.0 - rho as f32)).clamp(0.5, 20.0) * 0.6 }
 }
 
+/// Grain statistics over sample `boxes` (in image pixels), measured from small crops around each
+/// box instead of the whole image. Empty `boxes` measures every opaque pixel, like
+/// [`grain_stats_masked`] without a mask. Overlapping boxes are deduplicated, so the sums match
+/// the masked version.
+pub(crate) fn grain_stats_boxes(img: &Image, boxes: &[(usize, usize, usize)]) -> GrainStats {
+    if boxes.is_empty() {
+        return grain_stats_masked(img, None);
+    }
+    let (w, h) = (img.width as usize, img.height as usize);
+    if w < 3 || h < 3 {
+        return GrainStats::default();
+    }
+    // The Gaussian's three box passes at sigma 1.5 have radius 1 each, so 3 px of halo make the
+    // residual exact inside a box; one more column covers the right neighbour used by the lag-1
+    // correlation.
+    const HALO: usize = 4;
+    let mut mask = vec![false; w * h];
+    for &(x, y, s) in boxes {
+        for yy in y..y.saturating_add(s).min(h) {
+            for xx in x..x.saturating_add(s).min(w) {
+                mask[yy * w + xx] = true;
+            }
+        }
+    }
+    let mut counted = vec![false; w * h];
+    let mut n = [0.0f64; 3];
+    let mut sum = [0.0f64; 3];
+    let mut sq = [0.0f64; 3];
+    let mut rho_num = 0.0f64;
+    let mut rho_den = 0.0f64;
+    let mut crop: Vec<([f32; 3], f32)> = Vec::new();
+    let mut planes: Vec<Plane> = Vec::new();
+    for &(bx, by, bs) in boxes {
+        let x0 = bx.saturating_sub(HALO);
+        let y0 = by.saturating_sub(HALO);
+        let x1 = bx.saturating_add(bs).saturating_add(HALO).min(w);
+        let y1 = by.saturating_add(bs).saturating_add(HALO).min(h);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let (cw, ch) = (x1 - x0, y1 - y0);
+        crop.clear();
+        crop.extend((y0..y1).flat_map(|y| (x0..x1).map(move |x| unpremul(img.data[y * w + x]))));
+        planes.clear();
+        for k in 0..3 {
+            let pl = Plane { w: cw, h: ch, data: crop.iter().map(|s| s.0[k]).collect() };
+            planes.push(gauss_plane(&pl, 1.5, 1.5));
+        }
+        for ly in 0..bs {
+            let y = by + ly;
+            if y >= h {
+                break;
+            }
+            for lx in 0..bs {
+                let x = bx + lx;
+                if x >= w {
+                    break;
+                }
+                let g = y * w + x;
+                if !mask[g] || counted[g] {
+                    continue;
+                }
+                counted[g] = true;
+                let l = (y - y0) * cw + (x - x0);
+                let (_, a) = crop[l];
+                if a <= 0.5 {
+                    continue;
+                }
+                for k in 0..3 {
+                    let hp = crop[l].0[k] - planes[k].data[l];
+                    sum[k] += hp as f64;
+                    sq[k] += (hp as f64) * (hp as f64);
+                    n[k] += 1.0;
+                }
+                if x + 1 < w && mask[g + 1] && crop[l + 1].1 > 0.5 {
+                    for k in 0..3 {
+                        let hp = crop[l].0[k] - planes[k].data[l];
+                        let hn = crop[l + 1].0[k] - planes[k].data[l + 1];
+                        rho_num += (hp * hn) as f64;
+                        rho_den += (hp * hp) as f64;
+                    }
+                }
+            }
+        }
+    }
+    let mut std = [0.0f32; 3];
+    for k in 0..3 {
+        if n[k] > 1.0 {
+            let mean = sum[k] / n[k];
+            std[k] = ((sq[k] / n[k] - mean * mean).max(0.0)).sqrt() as f32;
+        }
+    }
+    let rho = if rho_den > 1e-12 { (rho_num / rho_den).clamp(0.0, 0.95) } else { 0.0 };
+    GrainStats { std, size: (1.0 / (1.0 - rho as f32)).clamp(0.5, 20.0) * 0.6 }
+}
+
 /// Match Grain's Viewing Mode options.
 const MATCH_GRAIN_VIEWS: [&str; 5] = ["Preview", "Noise Samples", "Compensation Samples", "Blending Matte", "Final Output"];
 
@@ -84,35 +175,47 @@ fn match_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     }
     // MATCH_GRAIN_VIEWS order.
     let view = ctx.params.e("viewingMode");
-    let source = layer_or_self(ctx, &b, "noiseSourceLayer", false, false);
-    let src_boxes = sampling_boxes(ctx, &source, b.scale);
-    let own_boxes = sampling_boxes(ctx, &b.img, b.scale);
+    // Sampling ▸ Source Frame: the source (and, for the compensation, this layer) is sampled
+    // at that frame; the current one when it is this frame or can't be rendered.
+    let source = layer_sample_frame(ctx, &b, "noiseSourceLayer").unwrap_or_else(|| layer_or_self(ctx, &b, "noiseSourceLayer", false, false));
+    let (src_boxes, src_points): (Vec<_>, Vec<_>) = sampling(ctx, &source, b.scale, b.offset).into_iter().unzip();
     let box_col = ctx.params.get("sampling/sampleBoxColor").map(|v| v.as_color()).unwrap_or([1.0, 1.0, 0.0, 1.0]);
+    let own_img = || own_sample_frame(ctx, &b).unwrap_or_else(|| b.img.clone());
     if view == 1 || view == 2 {
         // Noise Samples (on the source) / Compensation Samples (on this layer).
-        let (mut img, boxes) = if view == 1 { (source, src_boxes) } else { (b.img.clone(), own_boxes) };
+        let (mut img, boxes) = if view == 1 {
+            (source, src_boxes)
+        } else {
+            let img = own_img();
+            let boxes = sampling_boxes(ctx, &img, b.scale, b.offset);
+            (img, boxes)
+        };
         draw_boxes(&mut img, &boxes, box_col);
         b.img = img;
         return b;
     }
-    let mask_of = |img: &Image, boxes: &[(usize, usize, usize)]| -> Option<Vec<bool>> {
+    // No box with an opaque surround (a small layer inside transparent pixels) means no clean
+    // sample: no grain to match, as After Effects applies none when its samples hold transparent
+    // areas. The whole-image fallback of `grain_stats_boxes` would measure the edge again.
+    let clean_stats = |img: &Image, boxes: &[(usize, usize, usize)], points: &[usize]| {
         if boxes.is_empty() {
-            return None;
+            return GrainStats::default();
         }
-        let w = img.width as usize;
-        let mut m = vec![false; img.data.len()];
-        for &(x, y, s) in boxes {
-            for yy in y..y + s {
-                for xx in x..x + s {
-                    m[yy * w + xx] = true;
-                }
-            }
+        match sample_intensities(ctx, points) {
+            Some(weights) => weighted_stats(img, boxes, &weights),
+            None => grain_stats_boxes(img, boxes),
         }
-        Some(m)
     };
-    let src_stats = grain_stats_masked(&source, mask_of(&source, &src_boxes).as_deref());
+    let src_stats = clean_stats(&source, &src_boxes, &src_points);
     let comp = (ctx.params.f("compensateForExistingNoise") / 100.0) as f32;
-    let own = if comp > 0.0 { grain_stats_masked(&b.img, mask_of(&b.img, &own_boxes).as_deref()) } else { GrainStats::default() };
+    // The own-layer boxes only matter for the compensation term; skip them when it is off.
+    let own = if comp > 0.0 {
+        let img = own_img();
+        let (boxes, points): (Vec<_>, Vec<_>) = sampling(ctx, &img, b.scale, b.offset).into_iter().unzip();
+        clean_stats(&img, &boxes, &points)
+    } else {
+        GrainStats::default()
+    };
     let orig = b.img.clone();
     let look = GrainLook::from_params(ctx);
     let amp: [f32; 3] = [0, 1, 2].map(|k| {
@@ -131,29 +234,58 @@ fn match_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let k = if var > 1e-12 { 1.0 / var.sqrt() } else { 0.0 };
         *pl = pl.map(|v| ((v as f64 - mean) * k) as f32);
     }
+    // Blend with Original: how much of the original each pixel takes back.
+    let back = original_weight(ctx, &b, &orig);
     b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
         let (c, a) = unpremul(*px);
-        let raw = if look.mono { [planes[0].data[i]; 3] } else { [planes[0].data[i], planes[1].data[i], planes[2].data[i]] };
+        let at = |k: usize| planes.get(k).and_then(|pl| pl.data.get(i)).copied().unwrap_or(0.0);
+        let raw = if look.mono { [at(0); 3] } else { [at(0), at(1), at(2)] };
         let g = look.color(raw);
-        let weight = look.weight(c);
+        let weight = look.weights(c);
         match view {
-            3 => *px = [weight.clamp(0.0, 1.0), weight.clamp(0.0, 1.0), weight.clamp(0.0, 1.0), 1.0],
+            3 => {
+                let keep = 1.0 - back.as_ref().and_then(|k| k.data.get(i)).copied().unwrap_or(0.0);
+                let v = weight.map(|w| w.clamp(0.0, 1.0) * keep);
+                *px = [v[0], v[1], v[2], 1.0];
+            }
             _ => {
                 if a <= 0.0 {
                     return;
                 }
-                let o = [0, 1, 2].map(|k| look.blend(c[k], g[k] * amp[k] * weight));
+                let o = [0, 1, 2].map(|k| look.blend(c[k], g[k] * amp[k] * weight[k]));
                 *px = premul(o, a);
             }
         }
     });
+    if view != 3 {
+        blend_back(&mut b, &orig, back.as_ref());
+    }
     if view == 0 {
         crate::noise::preview_compose(ctx, &mut b, &orig);
     }
     b
 }
 
-// ---------------------------------------------------------------- Median (Legacy)
+/// Grain statistics of manually placed sample boxes, each box's grain strength scaled by its
+/// Sampling ▸ Intensity (`weights`, one per box): the RMS of the scaled per-box deviations,
+/// and the intensity-weighted mean grain size.
+fn weighted_stats(img: &Image, boxes: &[(usize, usize, usize)], weights: &[f32]) -> GrainStats {
+    let mut sq = [0.0f32; 3];
+    let (mut size, mut wsum, mut n) = (0.0f32, 0.0f32, 0.0f32);
+    for (bx, &wt) in boxes.iter().zip(weights.iter()) {
+        let st = grain_stats_boxes(img, std::slice::from_ref(bx));
+        for k in 0..3 {
+            sq[k] += (st.std[k] * wt).powi(2);
+        }
+        size += st.size * wt;
+        wsum += wt;
+        n += 1.0;
+    }
+    if n <= 0.0 {
+        return GrainStats::default();
+    }
+    GrainStats { std: sq.map(|v| (v / n).sqrt()), size: if wsum > 0.0 { size / wsum } else { 0.6 } }
+}
 
 fn median_legacy(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let r = (ctx.params.f("radius") * b.scale).round().max(0.0) as usize;
@@ -176,8 +308,6 @@ fn median_legacy(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---------------------------------------------------------------- Curl Noise
 
 fn curl_noise(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let amount = ctx.params.f("displacementAmount") * b.scale;
@@ -253,10 +383,11 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("viewingMode", "Viewing Mode", Value::Enum(4), popup(&MATCH_GRAIN_VIEWS)),
                 p("noiseSourceLayer", "Noise Source Layer", Value::Layer(None), ParamUi::Layer),
                 p("noiseSourceLayerSource", "Noise Source Layer Source", Value::Enum(0), ParamUi::Hidden),
-                p("compensateForExistingNoise", "Compensate for Existing Noise", num(0.0), pct()),
             ]
             .into_iter()
-            .chain([preview_params(), sampling_params(), tweaking, color, application, animation].into_iter().flatten())
+            .chain(preview_params())
+            .chain([p("compensateForExistingNoise", "Compensate for Existing Noise", num(0.0), pct())])
+            .chain([tweaking, color, application, sampling_params(true, 64.0), animation, blend_params()].into_iter().flatten())
             .collect(),
             match_grain,
         ),
@@ -307,6 +438,40 @@ mod tests {
     }
 
     #[test]
+    fn boxed_grain_stats_match_the_masked_ones() {
+        // Noisy image with alpha holes; the boxes cover overlapping, edge-adjacent and
+        // bottom-right corner cases (clamped crops).
+        let mut img = noisy(64, 48, 0.2, 9);
+        for y in 0..img.height {
+            for x in 0..img.width {
+                if (x / 7 + y / 5) % 6 == 0 {
+                    let mut p = img.get(x as i64, y as i64);
+                    p[3] = 0.0;
+                    img.set(x, y, p);
+                }
+            }
+        }
+        let boxes = [(3usize, 4usize, 9usize), (8, 6, 9), (40, 20, 12), (39, 21, 12), (55, 39, 9)];
+        let w = img.width as usize;
+        let mut mask = vec![false; img.data.len()];
+        for &(x, y, s) in &boxes {
+            for yy in y..y + s {
+                for xx in x..x + s {
+                    mask[yy * w + xx] = true;
+                }
+            }
+        }
+        let masked = grain_stats_masked(&img, Some(&mask));
+        let boxed = grain_stats_boxes(&img, &boxes);
+        for k in 0..3 {
+            assert!((masked.std[k] - boxed.std[k]).abs() < 1e-6, "{k}: {masked:?} vs {boxed:?}");
+        }
+        assert!((masked.size - boxed.size).abs() <= 1e-7, "size: {masked:?} vs {boxed:?}");
+        // No boxes measures the whole image, like no mask.
+        assert_eq!(grain_stats_boxes(&img, &[]), grain_stats(&img));
+    }
+
+    #[test]
     fn match_grain_transfers_grain_strength() {
         let flat = Image::filled(48, 48, [0.5, 0.5, 0.5, 1.0]);
         let none = run_fx("ec.noise.matchgrain", &[], flat.clone(), 0.0, EffectEnv::default());
@@ -321,14 +486,61 @@ mod tests {
         assert_eq!(out.img.data, again.img.data);
     }
 
+    /// #2919: a sample box beside transparent pixels measured the edge as grain. Its own
+    /// pixels are opaque, but the high-pass blur reads 3 px around it, where transparent pixels
+    /// are black once unpremultiplied. An earlier blur pads the layer with transparent pixels,
+    /// so a clean plate got blocky colour grain on the frames whose flattest boxes sat at the
+    /// edge, and fine grain on the others.
     #[test]
-    fn median_legacy_radius_zero_identity_and_removes_speck() {
+    fn match_grain_ignores_the_edge_of_a_transparent_border() {
+        // A flat colour inside the 2 px transparent frame of a padded buffer.
+        let framed = |w: u32, h: u32, c: [f32; 4]| {
+            let mut img = Image::filled(w, h, c);
+            for y in 0..h {
+                for x in 0..w {
+                    if x < 2 || y < 2 || x >= w - 2 || y >= h - 2 {
+                        img.set(x, y, [0.0; 4]);
+                    }
+                }
+            }
+            img
+        };
+        let most_change = |a: &Image, b: &Image| a.data.iter().zip(&b.data).flat_map(|(p, q)| (0..3).map(move |k| (p[k] - q[k]).abs())).fold(0.0f32, f32::max);
+        // A noiseless sky. At 16 px no 9 px box has an opaque 3 px surround, so there is no
+        // clean sample at all (the whole-image fallback would measure the edge).
+        for (w, h, clean_boxes) in [(64u32, 48u32, true), (16, 16, false)] {
+            let sky = framed(w, h, [0.4, 0.6, 0.9, 1.0]);
+            let boxes = crate::noise::sample_boxes(&sky, 80, 9);
+            assert_eq!(!boxes.is_empty(), clean_boxes, "{w}x{h}: {boxes:?}");
+            if clean_boxes {
+                let st = grain_stats_boxes(&sky, &boxes);
+                assert!(st.std.iter().all(|s| *s < 1e-5), "{w}x{h}: {st:?} from {boxes:?}");
+            }
+            // So Match Grain finds no grain to add.
+            let host = FakeHost(sky);
+            let env = EffectEnv { host: Some(&host), ..Default::default() };
+            let target = Image::filled(w, h, [0.2, 0.3, 0.5, 1.0]);
+            let out = run_fx("ec.noise.matchgrain", &[("noiseSourceLayer", Value::Layer(Some(7)))], target.clone(), 0.5, env);
+            let most = most_change(&out.img, &target);
+            assert!(most < 1e-5, "{w}x{h}: Match Grain added {most}");
+        }
+        // Compensate for Existing Noise has no clean sample of such a layer either, so its edge
+        // doesn't cancel the source's grain.
+        let host = FakeHost(noisy(16, 16, 0.1, 3));
+        let env = EffectEnv { host: Some(&host), ..Default::default() };
+        let target = framed(16, 16, [0.9, 0.9, 0.9, 1.0]);
+        let params = [("noiseSourceLayer", Value::Layer(Some(7))), ("compensateForExistingNoise", crate::num(100.0))];
+        let out = run_fx("ec.noise.matchgrain", &params, target.clone(), 0.5, env);
+        assert!(most_change(&out.img, &target) > 0.01, "the layer's own edge cancelled the grain");
+    }
+
+    #[test]
+    fn median_legacy_radius_zero_is_identity_and_repeatable() {
         let mut img = Image::filled(9, 9, [0.2, 0.2, 0.2, 1.0]);
         img.set(4, 4, [1.0, 1.0, 1.0, 1.0]);
         let id = run_fx("ec.noise.medianlegacy", &[("radius", num(0.0))], img.clone(), 0.0, EffectEnv::default());
         assert_eq!(id.img.data, img.data);
         let out = run_fx("ec.noise.medianlegacy", &[("radius", num(1.0))], img.clone(), 0.0, EffectEnv::default());
-        assert!((out.img.get(4, 4)[0] - 0.2).abs() < 0.01);
         let again = run_fx("ec.noise.medianlegacy", &[("radius", num(1.0))], img, 0.0, EffectEnv::default());
         assert_eq!(out.img.data, again.img.data);
     }

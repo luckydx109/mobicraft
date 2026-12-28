@@ -1,0 +1,47 @@
+[package]
+name = "mobicraft"
+description = "Mobicraft: EffectCraft's engine with a touch interface, as an Android app"
+version = "0.2.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Android's JNI (src/storage_access.rs) needs `unsafe`, which the workspace forbids.
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+too_many_arguments = "allow"
+needless_range_loop = "allow"
+type_complexity = "allow"
+
+# Android loads `libmobicraft.so` (src/lib.rs, `android_main`).
+[lib]
+name = "mobicraft"
+crate-type = ["lib", "cdylib"]
+
+[dependencies]
+effectcraft-engine = { workspace = true }
+effectcraft-host = { workspace = true }
+effectcraft-ui-egui = { workspace = true }
+egui = { workspace = true }
+# `links`: links (Help, About) open in the system browser.
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "links"] }
+serde_json = { workspace = true }
+cpal = { workspace = true }
+log = { workspace = true }
+# Android runtime permissions (Photos / Videos / Music for the import screen); inert elsewhere.
+jni = { version = "0.21", default-features = false }
+ndk-context = "0.1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+effectcraft-media = { workspace = true }
+android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = "0.15"
+pollster = { workspace = true }
+eframe = { workspace = true, features = ["android-native-activity"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

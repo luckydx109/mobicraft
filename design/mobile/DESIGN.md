@@ -83,17 +83,15 @@ step with `mobile_menu::hidden`.
 ## Getting new EffectCraft features: the Update button
 A phone cannot build the app from source, so the work happens on GitHub and the button installs the result.
 
-1. A scheduled workflow sees a new EffectCraft release and runs `mobile-sync/sync.py`.
-2. If files conflict, it opens a pull request for a person or an AI to finish. Otherwise it goes on by itself.
-3. `check_surface_map.py` proves that every touch control still has its command. `extract_surface.py --since` lists what is new.
-4. Tests run, then a signed APK is built and put on Mobicraft's GitHub releases.
-5. The app's Update button compares versions, downloads that APK, checks its signature and asks Android to install it. Projects stay in place.
+1. Every day a workflow looks for a new EffectCraft release and merges it (`packaging/upstream/sync.sh`).
+2. If both sides changed the same lines, it opens an issue for a person or an AI. Otherwise it goes on by itself.
+3. The phone tests run, a signed APK is built, and a pull request with it is opened.
+4. A person tries that APK and merges. The app reads `download/version.json` on `main`.
+5. The app's Update button downloads the APK, checks its size and checksum and asks Android to install it.
+   Android only takes one signed with the same key. Projects stay in place.
 
 New commands and effects need no new screen: the app builds "All tools" and "Add effect" from the engine's own
-lists, and marks new entries until someone gives them a touch control. The workflow and the real button are **not built yet**.
-
-On 28 December 2026 this repo was at EffectCraft 0.14.0 and upstream at 0.27.1. A dry run of the sync
-found 9 files with conflicts, four of them in `crates/export` and four in `crates/ui-egui`.
+lists. How it works is in [`docs/MOBILE_UI.md`](../../docs/MOBILE_UI.md).
 
 ## Licence duties
 EffectCraft is MIT or Apache-2.0: keep its licence text, `NOTICE` and attribution in the app (Settings, Open source).

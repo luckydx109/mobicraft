@@ -10,7 +10,7 @@ use effectcraft_engine::commands::text_edit::layer_doc;
 use effectcraft_engine::keyframe::{Interp, side_ease, spatial_segment_length};
 use effectcraft_engine::project::{ItemKind, Layer, LayerId, LayerSource, props::GroupKind};
 
-use crate::icons::Icon;
+use crate::mobile_icons::Icon;
 use crate::mobile_kit::{self as kit, Btn};
 use crate::mobile_props::{self as props, Cmd, exec};
 use crate::mobile_timeline as tl;
@@ -22,6 +22,7 @@ use crate::{EffectcraftApp, widgets};
 pub enum Panel {
     Add,
     Transform,
+    Motion,
     Effects,
     AddEffect,
     Text,
@@ -36,8 +37,13 @@ pub enum Panel {
     Camera,
     Layer,
     Styles,
+    Arrange,
     Markers,
     History,
+    /// The project's files and compositions.
+    Files,
+    /// How the preview looks.
+    View,
     Tools,
 }
 
@@ -57,9 +63,13 @@ impl Panel {
             Panel::Speed => "Speed",
             Panel::Audio => "Audio",
             Panel::Parent => "Parent and matte",
+            Panel::Motion => "Motion",
             Panel::Camera => "Camera and light",
             Panel::Layer => "Layer",
             Panel::Styles => "Shadow, glow and stroke",
+            Panel::Arrange => "Line up",
+            Panel::Files => "Project files",
+            Panel::View => "Preview",
             Panel::Markers => "Markers",
             Panel::History => "History",
             Panel::Tools => "All tools",
@@ -67,7 +77,7 @@ impl Panel {
     }
     /// Whether the panel works on the selected layer (and so closes without one).
     pub fn needs_layer(self) -> bool {
-        !matches!(self, Panel::Add | Panel::Markers | Panel::History | Panel::Tools | Panel::AddEffect)
+        !matches!(self, Panel::Add | Panel::Markers | Panel::History | Panel::Files | Panel::View | Panel::Tools | Panel::AddEffect)
     }
     fn dial(self) -> bool {
         matches!(self, Panel::Transform | Panel::Effects | Panel::Shape | Panel::Mask | Panel::Audio | Panel::Camera | Panel::Styles | Panel::Speed)
@@ -134,47 +144,49 @@ fn has_audio(app: &EffectcraftApp, l: &Layer) -> bool {
 /// The entries of the bar; `None` is a divider.
 fn items(app: &EffectcraftApp, ctx: &egui::Context) -> Vec<Option<Dock>> {
     if let Some(g) = crate::mobile::GROUPS.iter().find(|g| app.ui.tool != Tool::Selection && g.tools.iter().any(|(t, _)| *t == app.ui.tool)) {
-        let mut v = vec![Some(Dock { id: "done", label: "Done", icon: Icon::Selection, act: Do::ToolDone }), None];
-        v.extend(g.tools.iter().map(|(t, name)| Some(Dock { id: name, label: name, icon: t.icon(), act: Do::Pick(*t) })));
+        let mut v = vec![Some(Dock { id: "done", label: "Done", icon: Icon::Pc(crate::icons::Icon::Selection), act: Do::ToolDone }), None];
+        v.extend(g.tools.iter().map(|(t, name)| Some(Dock { id: name, label: name, icon: Icon::Pc(t.icon()), act: Do::Pick(*t) })));
         return v;
     }
     if !app.session.state.selected_keys.is_empty() {
         return vec![
-            cmd("ease", "Easy ease", Icon::Keyframe, "keys.easyEase", json!({})),
-            cmd("linear", "Linear", Icon::ChevronRight, "keys.interpolation", json!({"interpolation": "linear"})),
-            cmd("hold", "Hold", Icon::Solid, "keys.interpolation", json!({"interpolation": "hold"})),
+            cmd("ease", "Easy ease", Icon::Ease, "keys.easyEase", json!({})),
+            cmd("linear", "Linear", Icon::Linear, "keys.interpolation", json!({"interpolation": "linear"})),
+            cmd("hold", "Hold", Icon::Hold, "keys.interpolation", json!({"interpolation": "hold"})),
             open("graph", "Graph", Icon::Graph, Panel::Graph),
             None,
+            cmd("reverse", "Reverse", Icon::Reverse, "keys.timeReverse", json!({})),
             cmd("copy", "Copy", Icon::Clone, "keys.copy", json!({})),
-            cmd("paste", "Paste", Icon::Duplicate, "keys.paste", json!({})),
+            cmd("paste", "Paste", Icon::Paste, "keys.paste", json!({})),
             cmd("delete", "Delete", Icon::Trash, "keys.delete", json!({})),
-            cmd("done", "Done", Icon::Close, "keys.deselectAll", json!({})),
+            cmd("done", "Done", Icon::Check, "keys.deselectAll", json!({})),
         ];
     }
-    if tl::choosing_many(ctx) {
+    if tl::choosing_many(ctx) || app.session.state.selected_layers.len() > 1 {
         return vec![
-            Some(Dock { id: "done", label: "Done", icon: Icon::Close, act: Do::ManyOff }),
-            cmd("all", "All", Icon::Columns, "edit.selectAll", json!({})),
+            Some(Dock { id: "done", label: "Done", icon: Icon::Check, act: Do::ManyOff }),
+            cmd("all", "All", Icon::SelectAll, "edit.selectAll", json!({})),
             None,
             cmd("group", "Group", Icon::Comp, "layer.precompose", json!({"mode": "move"})),
             cmd("duplicate", "Duplicate", Icon::Duplicate, "edit.duplicate", json!({})),
-            cmd("split", "Split", Icon::Scissors, "edit.splitLayer", json!({})),
+            cmd("split", "Split", Icon::Split, "edit.splitLayer", json!({})),
             cmd("delete", "Delete", Icon::Trash, "edit.clear", json!({})),
+            open("arrange", "Line up", Icon::AlignLeft, Panel::Arrange),
             open("parent", "Parent", Icon::Link, Panel::Parent),
-            open("blend", "Blend", Icon::Channel, Panel::Blend),
+            open("blend", "Blend", Icon::Blend, Panel::Blend),
         ];
     }
     let Some((l, _)) = selected(app) else {
         return vec![
             Some(Dock { id: "media", label: "Media", icon: Icon::Image, act: Do::Go(Go::Media) }),
             cmd("text", "Text", Icon::Type, "layer.newText", json!({})),
-            cmd("shape", "Shape", Icon::Rectangle, "layer.newShape", json!({"kind": "rect"})),
+            cmd("shape", "Shape", Icon::Shape, "layer.newShape", json!({"kind": "rect"})),
             cmd("solid", "Colour", Icon::Solid, "layer.newSolid", json!({"color": "#3f7fd9"})),
             None,
-            Some(Dock { id: "project", label: "Project", icon: Icon::Folder, act: Do::Go(Go::Section("Assets")) }),
-            Some(Dock { id: "comp", label: "Size", icon: Icon::Comp, act: Do::Go(Go::CompSettings) }),
-            open("markers", "Markers", Icon::MarkerBin, Panel::Markers),
-            open("history", "History", Icon::Undo, Panel::History),
+            Some(Dock { id: "project", label: "Project", icon: Icon::Folder, act: Do::Go(Go::Open(Panel::Files)) }),
+            Some(Dock { id: "comp", label: "Size", icon: Icon::Size, act: Do::Go(Go::CompSettings) }),
+            open("markers", "Markers", Icon::Flag, Panel::Markers),
+            open("history", "History", Icon::History, Panel::History),
             open("tools", "All tools", Icon::Grid, Panel::Tools),
         ];
     };
@@ -185,7 +197,7 @@ fn items(app: &EffectcraftApp, ctx: &egui::Context) -> Vec<Option<Dock>> {
     let mut v = Vec::new();
     match &l.source {
         LayerSource::Text => v.push(open("text", "Text", Icon::Type, Panel::Text)),
-        LayerSource::Shape => v.push(open("shape", "Shape", Icon::ShapeLayer, Panel::Shape)),
+        LayerSource::Shape => v.push(open("shape", "Shape", Icon::Shape, Panel::Shape)),
         LayerSource::Solid { .. } if !l.switches.adjustment => v.push(open("color", "Colour", Icon::Solid, Panel::Color)),
         LayerSource::Camera => v.push(open("camera", "Camera", Icon::Camera, Panel::Camera)),
         LayerSource::Light { .. } => v.push(open("camera", "Light", Icon::Light, Panel::Camera)),
@@ -193,7 +205,10 @@ fn items(app: &EffectcraftApp, ctx: &egui::Context) -> Vec<Option<Dock>> {
         _ => {}
     }
     if seen {
-        v.push(open("transform", "Transform", Icon::PanCamera, Panel::Transform));
+        v.push(open("transform", "Transform", Icon::Move, Panel::Transform));
+    }
+    if seen && !l.is_camera() && !l.is_light() {
+        v.push(open("motion", "Motion", crate::mobile_motion::ICON, Panel::Motion));
     }
     if sound || !seen {
         v.push(open("effects", "Effects", Icon::Fx, Panel::Effects));
@@ -203,16 +218,19 @@ fn items(app: &EffectcraftApp, ctx: &egui::Context) -> Vec<Option<Dock>> {
     }
     v.push(open("graph", "Graph", Icon::Graph, Panel::Graph));
     v.push(None);
-    v.push(cmd("split", "Split", Icon::Scissors, "edit.splitLayer", json!({})));
+    v.push(cmd("split", "Split", Icon::Split, "edit.splitLayer", json!({})));
     v.push(cmd("duplicate", "Duplicate", Icon::Duplicate, "edit.duplicate", json!({})));
     v.push(cmd("delete", "Delete", Icon::Trash, "edit.clear", json!({})));
     v.push(cmd("trimIn", "Trim in", Icon::First, "layer.timing", json!({"op": "trimInToTime"})));
     v.push(cmd("trimOut", "Trim out", Icon::Last, "layer.timing", json!({"op": "trimOutToTime"})));
     v.push(None);
     if pixels {
-        v.push(open("blend", "Blend", Icon::Channel, Panel::Blend));
-        v.push(open("mask", "Mask", Icon::MaskVis, Panel::Mask));
-        v.push(open("styles", "Shadow", Icon::Sparkle, Panel::Styles));
+        v.push(open("blend", "Blend", Icon::Blend, Panel::Blend));
+        v.push(open("mask", "Mask", Icon::Mask, Panel::Mask));
+        v.push(open("styles", "Shadow", Icon::Style, Panel::Styles));
+    }
+    if pixels || matches!(l.source, LayerSource::Null) {
+        v.push(open("arrange", "Line up", Icon::AlignLeft, Panel::Arrange));
     }
     if seen {
         v.push(open("parent", "Parent", Icon::Link, Panel::Parent));
@@ -225,6 +243,7 @@ fn items(app: &EffectcraftApp, ctx: &egui::Context) -> Vec<Option<Dock>> {
     v
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dock_button(app: &mut EffectcraftApp, ui: &mut Ui, r: Rect, id: &str, label: &str, icon: Icon, on: bool, main: bool, u: f32) -> bool {
     let t = app.tokens;
     let resp = kit::tap(app, ui, r, id, label);
@@ -239,7 +258,12 @@ fn dock_button(app: &mut EffectcraftApp, ui: &mut Ui, r: Rect, id: &str, label: 
     if main {
         ui.painter().circle_filled(c - vec2(0.0, 9.0 * u), 14.0 * u, t.accent);
     }
-    crate::icons::paint(ui.painter(), Rect::from_center_size(c - vec2(0.0, 9.0 * u), vec2(21.0 * u, 21.0 * u)), icon, if main { kit::ON_ACCENT } else { col });
+    crate::mobile_icons::paint(
+        ui.painter(),
+        Rect::from_center_size(c - vec2(0.0, 9.0 * u), vec2(21.0 * u, 21.0 * u)),
+        icon,
+        if main { kit::ON_ACCENT } else { col },
+    );
     widgets::text_fit(
         ui.painter(),
         c + vec2(0.0, 15.0 * u),
@@ -269,7 +293,7 @@ pub fn dock(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, upright: bool, no
     let rest = if upright { Rect::from_min_max(pos2(rect.min.x, add.max.y), rect.max) } else { Rect::from_min_max(pos2(add.max.x, rect.min.y), rect.max) };
     let list = items(app, &ctx);
     // Another selection starts at its first tool.
-    let who = Id::new(("m-dock", list.iter().flatten().map(|d| d.id).collect::<Vec<_>>().join(",")));
+    let who = Id::unique(("m-dock", list.iter().flatten().map(|d| d.id).collect::<Vec<_>>().join(",")));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rest).id_salt("m-dock"));
     child.set_clip_rect(rest.intersect(ui.clip_rect()));
     let area = if upright { egui::ScrollArea::vertical() } else { egui::ScrollArea::horizontal() };
@@ -311,7 +335,7 @@ pub fn dock(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, upright: bool, no
             };
         });
     // More to the side: a soft edge.
-    if !upright && out.state.offset.x < out.content_size.x - out.inner_rect.width() - 1.0 {
+    if !upright && out.state.clamped_offset().x < out.content_size.x - out.inner_rect.width() - 1.0 {
         kit::fade(ui.painter(), Rect::from_min_max(pos2(rect.max.x - 22.0 * u, rect.min.y + 1.0), rect.max), true, t.header_bg);
     }
     match act {
@@ -388,7 +412,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, p: Panel, u: f32)
         tl::key_buttons(app, ui, keys, "panel", u);
         right = keys.min.x - 6.0 * u;
     }
-    let name = selected(app).filter(|_| p.needs_layer()).map(|(l, _)| l.name.clone());
+    let many = app.session.state.selected_layers.len();
+    let name = selected(app).filter(|_| p.needs_layer()).map(|(l, _)| if p == Panel::Arrange && many > 1 { format!("{many} layers") } else { l.name.clone() });
     let title = match name {
         Some(n) => format!("{}  ·  {n}", p.title()),
         None => p.title().to_string(),
@@ -403,8 +428,14 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, p: Panel, u: f32)
         t.text,
     );
     app.auto.add("mobile.panel", rect, p.title());
-    let r = Rect::from_min_max(pos2(rect.min.x, head.max.y), rect.max);
+    let mut r = Rect::from_min_max(pos2(rect.min.x, head.max.y), rect.max);
     let layer = selected(app).map(|(_, id)| id);
+    // (The graph has its own time.)
+    if let Some(layer) = layer.filter(|_| p.needs_layer() && p != Panel::Graph && r.height() > 200.0 * u) {
+        let strip = Rect::from_min_size(r.min, vec2(r.width(), crate::mobile_strip::H * u));
+        crate::mobile_strip::show(app, ui, strip, layer, u);
+        r.min.y = strip.max.y;
+    }
     if p == Panel::Graph {
         if let Some(layer) = layer {
             graph(app, ui, r, layer, u);
@@ -412,7 +443,14 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, p: Panel, u: f32)
         return go;
     }
     let salt = format!("{p:?}-{}", layer.unwrap_or(0));
-    let dial = p.dial() && (p != Panel::Effects || selected(app).is_some_and(|(l, _)| l.effects().is_some_and(|g| g.groups().next().is_some())));
+    // The dial turns one of the tool's own numbers; until there is one (no mask, no effect), no dial.
+    let own = match p {
+        Panel::Effects => Some("effects"),
+        Panel::Mask => Some("masks"),
+        Panel::Styles => Some("styles"),
+        _ => None,
+    };
+    let dial = p.dial() && own.is_none_or(|g| selected(app).is_some_and(|(l, _)| l.props.group(g).is_some_and(|g| g.groups().next().is_some())));
     props::body(app, ui, r, &salt, dial, u, |app, ui, w| {
         let next = match (p, layer) {
             (Panel::Add, _) => add(app, ui, w, u),
@@ -420,6 +458,11 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, p: Panel, u: f32)
             (Panel::Markers, _) => markers(app, ui, w, u),
             (Panel::History, _) => history(app, ui, w, u),
             (Panel::AddEffect, _) => add_effect(app, ui, w, u),
+            (Panel::Files, _) => crate::mobile_files::body(app, ui, w, u),
+            (Panel::View, _) => {
+                crate::mobile_view::body(app, ui, w, u);
+                None
+            }
             (_, None) => None,
             (Panel::Transform, Some(l)) => transform(app, ui, w, l, u),
             (Panel::Effects, Some(l)) => effects(app, ui, w, l, u),
@@ -433,6 +476,14 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, p: Panel, u: f32)
             (Panel::Parent, Some(l)) => parent(app, ui, w, l, u),
             (Panel::Camera, Some(l)) => camera(app, ui, w, l, u),
             (Panel::Styles, Some(l)) => styles(app, ui, w, l, u),
+            (Panel::Motion, Some(l)) => {
+                crate::mobile_motion::body(app, ui, w, l, u);
+                None
+            }
+            (Panel::Arrange, Some(_)) => {
+                crate::mobile_arrange::body(app, ui, w, u);
+                None
+            }
             (Panel::Layer, Some(l)) => layer_panel(app, ui, w, l, u),
             (Panel::Graph, _) => None,
         };
@@ -449,7 +500,15 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, p: Panel, u: f32)
 // ------------------------------------------------------------------------------------------------
 
 /// Buttons in even columns, each at least `least` wide; returns the one tapped.
-fn grid<S: AsRef<str>>(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, id: &str, least: f32, all: &[(S, Option<Icon>, bool)], u: f32) -> Option<usize> {
+pub(crate) fn grid<S: AsRef<str>>(
+    app: &mut EffectcraftApp,
+    ui: &mut Ui,
+    w: f32,
+    id: &str,
+    least: f32,
+    all: &[(S, Option<Icon>, bool)],
+    u: f32,
+) -> Option<usize> {
     let t = app.tokens;
     let gap = 7.0 * u;
     let room = w - 20.0 * u;
@@ -474,7 +533,7 @@ fn grid<S: AsRef<str>>(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, id: &str, 
             let c = r.center();
             let col = if *on { t.accent } else { t.text };
             if let Some(icon) = icon {
-                crate::icons::paint(ui.painter(), Rect::from_center_size(c - vec2(0.0, 10.0 * u), vec2(22.0 * u, 22.0 * u)), *icon, col);
+                crate::mobile_icons::paint(ui.painter(), Rect::from_center_size(c - vec2(0.0, 10.0 * u), vec2(22.0 * u, 22.0 * u)), *icon, col);
                 widgets::text_fit(ui.painter(), c + vec2(0.0, 17.0 * u), Align2::CENTER_CENTER, label, Tokens::medium(11.5), cw - 8.0 * u, col);
             } else {
                 widgets::text_fit(ui.painter(), c, Align2::CENTER_CENTER, label, Tokens::medium(13.0), cw - 12.0 * u, col);
@@ -497,7 +556,7 @@ fn row_frame(app: &EffectcraftApp, ui: &mut Ui, w: f32, name: &str, u: f32) -> R
 
 /// A number that is not a keyframed property: − value +, and a tap on the value types it.
 #[allow(clippy::too_many_arguments)]
-fn stepper(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, id: &str, name: &str, v: f64, step: f64, least: f64, c: Cmd, u: f32) {
+pub(crate) fn stepper(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, id: &str, name: &str, v: f64, step: f64, least: f64, c: Cmd, u: f32) {
     let t = app.tokens;
     let r = row_frame(app, ui, w, name, u);
     let b = vec2(42.0 * u, r.height());
@@ -517,6 +576,7 @@ fn stepper(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, id: &str, name: &str, 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn color_row(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, id: &str, name: &str, c: [f32; 3], on: Option<bool>, run: Cmd, u: f32) -> bool {
     let t = app.tokens;
     let r = row_frame(app, ui, w, name, u);
@@ -534,25 +594,25 @@ fn color_row(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, id: &str, name: &str
 }
 
 /// A name with a switch; returns whether it was tapped.
-fn switch_row(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, id: &str, name: &str, on: bool, u: f32) -> bool {
+pub(crate) fn switch_row(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, id: &str, name: &str, on: bool, u: f32) -> bool {
     let r = row_frame(app, ui, w, name, u);
     let s = Rect::from_min_size(pos2(r.max.x - 60.0 * u, r.center().y - 14.0 * u), vec2(48.0 * u, 28.0 * u));
     props::switch(app, ui, s, on, &format!("mobile.{id}"), name, u)
 }
 
 /// A name with a field that opens a list or a text sheet; returns whether it was tapped.
-fn field_row(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, id: &str, name: &str, value: &str, u: f32) -> bool {
+pub(crate) fn field_row(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, id: &str, name: &str, value: &str, u: f32) -> bool {
     let r = row_frame(app, ui, w, name, u);
     let f = Rect::from_min_max(pos2(r.min.x + w * 0.42, r.min.y + 5.0 * u), pos2(r.max.x - 10.0 * u, r.max.y - 5.0 * u));
     props::chooser(app, ui, f, value, &format!("mobile.{id}"), u)
 }
 
-fn wide_button(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, id: &str, name: &str, kind: Btn, u: f32) -> bool {
+pub(crate) fn wide_button(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, id: &str, name: &str, kind: Btn, u: f32) -> bool {
     let (r, _) = ui.allocate_exact_size(vec2(w, 56.0 * u), Sense::hover());
     kit::button(app, ui, r.shrink2(vec2(12.0 * u, 7.0 * u)), name, kind, true, &format!("mobile.{id}"), u)
 }
 
-fn note(app: &EffectcraftApp, ui: &mut Ui, w: f32, text: &str, u: f32) {
+pub(crate) fn note(app: &EffectcraftApp, ui: &mut Ui, w: f32, text: &str, u: f32) {
     let t = app.tokens;
     let g = ui.painter().layout(text.to_string(), Tokens::ui(13.0), t.text_dim, w - 28.0 * u);
     let (r, _) = ui.allocate_exact_size(vec2(w, g.size().y + 20.0 * u), Sense::hover());
@@ -660,7 +720,7 @@ fn effects(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, u: f32) ->
         selected(app).and_then(|(l, _)| l.effects().map(|g| g.groups().map(|g| (g.uid, g.name.clone(), g.enabled)).collect())).unwrap_or_default();
     let ctx = ui.ctx().clone();
     // Which effect shows its settings: the last one until another is tapped.
-    let key = Id::new(("m-fx-open", layer));
+    let key = Id::unique(("m-fx-open", layer));
     let shown = ctx.data(|d| d.get_temp::<u64>(key)).filter(|id| *id == 0 || list.iter().any(|f| f.0 == *id)).or(list.last().map(|f| f.0));
     if wide_button(app, ui, w, "fx.add", "Add an effect", Btn::Primary, u) {
         return Some(Go::Open(Panel::AddEffect));
@@ -679,7 +739,7 @@ fn effects(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, u: f32) ->
         let cell = |k: f32| Rect::from_min_size(pos2(r.max.x - 4.0 * u - b * k, r.min.y), vec2(b, r.height()));
         let nr = Rect::from_min_max(r.min, pos2(cell(4.0).min.x, r.max.y));
         let resp = kit::tap(app, ui, nr, &format!("mobile.fx.{uid}"), &name);
-        crate::icons::paint(
+        crate::mobile_icons::paint(
             ui.painter(),
             Rect::from_center_size(pos2(r.min.x + 18.0 * u, r.center().y), vec2(14.0 * u, 14.0 * u)),
             if is_open { Icon::ChevronDown } else { Icon::ChevronRight },
@@ -746,7 +806,7 @@ fn add_effect(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, u: f32) -> Option<G
     }
     let t = app.tokens;
     let ctx = ui.ctx().clone();
-    let key = Id::new("m-fx-cat");
+    let key = Id::unique("m-fx-cat");
     let cat = ctx.data(|d| d.get_temp::<usize>(key)).unwrap_or(0);
     let popular = [
         "Gaussian Blur",
@@ -826,7 +886,7 @@ fn add_effect(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, u: f32) -> Option<G
     if let Some((l, layer)) = selected(app)
         && let Some(g) = l.effects().and_then(|fx| fx.groups().last())
     {
-        ctx.data_mut(|d| d.insert_temp(Id::new(("m-fx-open", layer)), g.uid));
+        ctx.data_mut(|d| d.insert_temp(Id::unique(("m-fx-open", layer)), g.uid));
         if let Some(p) = g.props().find(|p| {
             props::shown(p, l.is_3d())
                 && !p.value.components().is_empty()
@@ -932,8 +992,13 @@ fn text(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, u: f32) -> Op
 
 fn shape(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, u: f32) -> Option<Go> {
     props::focus_in(app, layer, "contents");
-    if props::group_rows(app, ui, w, layer, "contents", u) == 0 {
+    let every = egui::Id::unique("m-shape-every");
+    let mut all = ui.data(|d| d.get_temp::<bool>(every)).unwrap_or(false);
+    if props::shape_rows(app, ui, w, layer, all, u) == 0 {
         note(app, ui, w, "This layer has no shape yet. Choose the pen or a shape and draw on the preview.", u);
+    } else if switch_row(app, ui, w, "shape.every", "Show every setting", all, u) {
+        all = !all;
+        ui.data_mut(|d| d.insert_temp(every, all));
     }
     kit::heading(app, ui, w, "Add to this shape", u);
     let kinds = [
@@ -1178,7 +1243,11 @@ fn camera(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, u: f32) -> 
     }
     if !light {
         kit::heading(app, ui, w, "Move it on the preview", u);
-        let tools = [("Orbit", Icon::Orbit, Tool::Orbit), ("Slide", Icon::PanCamera, Tool::PanCamera), ("Closer, further", Icon::Dolly, Tool::Dolly)];
+        let tools = [
+            ("Orbit", Icon::Pc(crate::icons::Icon::Orbit), Tool::Orbit),
+            ("Slide", Icon::Move, Tool::PanCamera),
+            ("Closer, further", Icon::Pc(crate::icons::Icon::Dolly), Tool::Dolly),
+        ];
         let cells: Vec<_> = tools.iter().map(|k| (k.0, Some(k.1), app.ui.tool == k.2)).collect();
         if let Some((_, _, tool)) = grid(app, ui, w, "camera.tool", 90.0, &cells, u).and_then(|i| tools.get(i)) {
             app.ui.tool = *tool;
@@ -1212,10 +1281,10 @@ fn styles(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, u: f32) -> 
         .unwrap_or_default();
     groups.sort_by_key(|g| g.0);
     if let Some((_, uid, _)) = groups.iter().find(|g| !g.0) {
-        if ui.ctx().data(|d| d.get_temp::<usize>(Id::new("m-styles-n"))) != Some(groups.len()) {
+        if ui.ctx().data(|d| d.get_temp::<usize>(Id::unique("m-styles-n"))) != Some(groups.len()) {
             props::focus_in(app, layer, &format!("@{uid}"));
         }
-        ui.ctx().data_mut(|d| d.insert_temp(Id::new("m-styles-n"), groups.len()));
+        ui.ctx().data_mut(|d| d.insert_temp(Id::unique("m-styles-n"), groups.len()));
     }
     for (_, uid, name) in &groups {
         kit::heading(app, ui, w, name, u);
@@ -1403,7 +1472,7 @@ fn graph(app: &mut EffectcraftApp, ui: &mut Ui, r: Rect, layer: u64, u: f32) {
     );
     let ctx = ui.ctx().clone();
     // While a handle is held its own position shows, not what the engine rounded it to.
-    let held = Id::new("m-graph-held");
+    let held = Id::unique("m-graph-held");
     let mut c = ctx.data(|d| d.get_temp::<[f32; 4]>(held)).unwrap_or(s.c);
     let mut moved = false;
     let mut busy = false;
@@ -1411,11 +1480,11 @@ fn graph(app: &mut EffectcraftApp, ui: &mut Ui, r: Rect, layer: u64, u: f32) {
         let pos = at(c[h], c[h + 1].clamp(-0.32, 1.32));
         let hr = Rect::from_center_size(pos, vec2(48.0 * u, 48.0 * u));
         app.auto.add(&format!("mobile.graph.{name}"), hr, "Curve handle");
-        let resp = ui.interact(hr, Id::new(("m-graph", name)), Sense::drag());
+        let resp = ui.interact(hr, Id::unique(("m-graph", name)), Sense::drag());
         if resp.drag_started() {
             ctx.data_mut(|d| {
-                let n = d.get_temp::<u64>(Id::new("m-graph-n")).unwrap_or(0);
-                d.insert_temp(Id::new("m-graph-n"), n + 1);
+                let n = d.get_temp::<u64>(Id::unique("m-graph-n")).unwrap_or(0);
+                d.insert_temp(Id::unique("m-graph-n"), n + 1);
             });
         }
         if resp.dragged() {
@@ -1432,7 +1501,7 @@ fn graph(app: &mut EffectcraftApp, ui: &mut Ui, r: Rect, layer: u64, u: f32) {
         ctx.data_mut(|d| d.remove::<[f32; 4]>(held));
     }
     if moved {
-        let n = ctx.data(|d| d.get_temp::<u64>(Id::new("m-graph-n"))).unwrap_or(0);
+        let n = ctx.data(|d| d.get_temp::<u64>(Id::unique("m-graph-n"))).unwrap_or(0);
         set_curve(app, layer, &s, c, &format!("m-graph-{n}"));
     }
     if s.hold && !busy {
@@ -1479,8 +1548,8 @@ fn graph(app: &mut EffectcraftApp, ui: &mut Ui, r: Rect, layer: u64, u: f32) {
                     keys(app, "keys.interpolation", json!({"out": "bezier"}));
                 }
                 let n = ctx.data_mut(|d| {
-                    let n = d.get_temp::<u64>(Id::new("m-graph-n")).unwrap_or(0) + 1;
-                    d.insert_temp(Id::new("m-graph-n"), n);
+                    let n = d.get_temp::<u64>(Id::unique("m-graph-n")).unwrap_or(0) + 1;
+                    d.insert_temp(Id::unique("m-graph-n"), n);
                     n
                 });
                 set_curve(app, layer, &s, *k, &format!("m-graph-{n}"));
@@ -1559,21 +1628,28 @@ fn tools(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, u: f32) -> Option<Go> {
     kit::heading(app, ui, w, "Work on the preview", u);
     let has_3d = app.session.active_comp().is_some_and(|c| c.has_3d());
     let groups: Vec<_> = crate::mobile::GROUPS.iter().filter(|g| !g.needs_3d || has_3d).filter_map(|g| g.tools.first().map(|(t, _)| (g.name, *t))).collect();
-    let cells: Vec<_> = groups.iter().map(|(n, t)| (*n, Some(t.icon()), app.ui.tool == *t)).collect();
+    let cells: Vec<_> = groups.iter().map(|(n, t)| (*n, Some(Icon::Pc(t.icon())), app.ui.tool == *t)).collect();
     if let Some((_, t)) = grid(app, ui, w, "tools.draw", 76.0, &cells, u).and_then(|i| groups.get(i)) {
         app.ui.tool = *t;
         go = Some(Go::Close);
     }
-    kit::heading(app, ui, w, "Quick", u);
-    let quick = [Panel::Markers, Panel::History, Panel::AddEffect];
-    let mut cells: Vec<(&str, Option<Icon>, bool)> = quick.iter().map(|p| (p.title(), None, false)).collect();
-    cells.push(("Composition size", None, false));
-    match grid(app, ui, w, "tools.quick", 120.0, &cells, u) {
-        Some(3) => go = Some(Go::CompSettings),
-        Some(i) => go = quick.get(i).map(|p| Go::Open(*p)),
+    kit::heading(app, ui, w, "This composition", u);
+    let quick = [
+        ("Settings", Icon::Size, Go::CompSettings),
+        ("New", Icon::NewComp, Go::NewComp),
+        ("Files", Icon::Folder, Go::Open(Panel::Files)),
+        ("Preview", Icon::Eye, Go::Open(Panel::View)),
+        ("Markers", Icon::Flag, Go::Open(Panel::Markers)),
+        ("History", Icon::History, Go::Open(Panel::History)),
+    ];
+    let mut cells: Vec<_> = quick.iter().map(|q| (q.0, Some(q.1), false)).collect();
+    cells.push(("Save frame", Some(crate::mobile_view::SAVE_ICON), false));
+    match grid(app, ui, w, "tools.quick", 76.0, &cells, u) {
+        Some(i) if i == quick.len() => crate::mobile_view::save_frame(app),
+        Some(i) => go = quick.get(i).map(|q| q.2.clone()),
         None => {}
     }
-    kit::heading(app, ui, w, "Panels of the PC version", u);
+    kit::heading(app, ui, w, "More panels", u);
     let names = crate::mobile::section_names();
     let cells: Vec<_> = names.iter().map(|n| (*n, None, false)).collect();
     if let Some(n) = grid(app, ui, w, "tools.section", 120.0, &cells, u).and_then(|i| names.get(i)) {

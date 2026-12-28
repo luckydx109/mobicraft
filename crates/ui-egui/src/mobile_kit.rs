@@ -4,7 +4,7 @@
 
 use egui::{Align2, Color32, CornerRadius, Id, Mesh, Rect, Response, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2};
 
-use crate::icons::Icon;
+use crate::mobile_icons::Icon;
 use crate::theme::Tokens;
 use crate::{EffectcraftApp, widgets};
 
@@ -20,7 +20,7 @@ pub fn dp(ctx: &egui::Context) -> f32 {
 /// A tap target registered with the automation registry (so tests and scripts can press it).
 pub fn tap(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, id: &str, label: &str) -> Response {
     app.auto.add(id, rect, label);
-    ui.interact(rect, Id::new(("m", id)), Sense::click())
+    ui.interact(rect, Id::unique(("m", id)), Sense::click())
 }
 
 /// A flat icon button with a pressed state (a finger has no hover). Returns whether it was tapped.
@@ -42,7 +42,7 @@ pub fn icon_tap(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, icon: Icon, l
         t.icon_active
     };
     let s = 22.0 * u;
-    crate::icons::paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(s, s)), icon, col);
+    crate::mobile_icons::paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(s, s)), icon, col);
     enabled && resp.clicked()
 }
 
@@ -139,7 +139,7 @@ pub fn strip(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, salt: &str, item
                 for (i, it) in items.iter().enumerate() {
                     let (r, _) = ui.allocate_exact_size(vec2(it.w, h), Sense::hover());
                     out.rects.push(r);
-                    let resp = ui.interact(r, Id::new(("m-strip-item", salt, it.id.as_str())), Sense::click());
+                    let resp = ui.interact(r, Id::unique(("m-strip-item", salt, it.id.as_str())), Sense::click());
                     app.auto.add(&it.id, r, &it.text);
                     let down = it.enabled && resp.is_pointer_button_down_on();
                     let inner = r.shrink2(vec2(2.0 * u, 5.0 * u));
@@ -157,7 +157,7 @@ pub fn strip(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, salt: &str, item
                         } else {
                             t.icon_active
                         };
-                        crate::icons::paint(p, Rect::from_center_size(r.center(), vec2(22.0 * u, 22.0 * u)), icon, col);
+                        crate::mobile_icons::paint(p, Rect::from_center_size(r.center(), vec2(22.0 * u, 22.0 * u)), icon, col);
                     } else {
                         if down {
                             p.rect_filled(inner, 10.0 * u, t.pressed);
@@ -188,10 +188,10 @@ pub fn strip(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, salt: &str, item
     let max_off = (sa.content_size.x - sa.inner_rect.width()).max(0.0);
     let p = ui.painter();
     let fw = 18.0 * u;
-    if sa.state.offset.x > 1.0 {
+    if sa.state.clamped_offset().x > 1.0 {
         fade(p, Rect::from_min_size(rect.min, vec2(fw, h)), false, t.header_bg);
     }
-    if sa.state.offset.x < max_off - 1.0 {
+    if sa.state.clamped_offset().x < max_off - 1.0 {
         fade(p, Rect::from_min_max(pos2(rect.max.x - fw, rect.min.y), rect.max), true, t.header_bg);
     }
     out
@@ -199,7 +199,7 @@ pub fn strip(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, salt: &str, item
 
 /// Run `add` in an Area on the foreground layer covering `rect`.
 pub fn overlay(ctx: &egui::Context, id: &str, rect: Rect, add: impl FnOnce(&mut Ui)) {
-    egui::Area::new(Id::new(id)).order(egui::Order::Foreground).fixed_pos(rect.min).constrain(false).show(ctx, |ui| {
+    egui::Area::new(Id::unique(id)).order(egui::Order::Foreground).fixed_pos(rect.min).constrain(false).show(ctx, |ui| {
         ui.set_clip_rect(rect);
         let (_, _) = ui.allocate_exact_size(rect.size(), Sense::hover());
         add(ui);
@@ -209,7 +209,7 @@ pub fn overlay(ctx: &egui::Context, id: &str, rect: Rect, add: impl FnOnce(&mut 
 /// A full-bounds layer that swallows taps; returns true when it was tapped (dismiss).
 pub fn scrim(ctx: &egui::Context, id: &str, bounds: Rect, alpha: u8) -> bool {
     let mut tapped = false;
-    egui::Area::new(Id::new(id)).order(egui::Order::Foreground).fixed_pos(bounds.min).constrain(false).show(ctx, |ui| {
+    egui::Area::new(Id::unique(id)).order(egui::Order::Foreground).fixed_pos(bounds.min).constrain(false).show(ctx, |ui| {
         let (r, resp) = ui.allocate_exact_size(bounds.size(), Sense::click());
         if alpha > 0 {
             ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(alpha));
@@ -303,7 +303,7 @@ pub fn list_row(
     let col = if enabled { t.text } else { t.text_faint };
     let mut x = r.min.x + 12.0 * u;
     if let Some(icon) = icon {
-        crate::icons::paint(
+        crate::mobile_icons::paint(
             p,
             Rect::from_center_size(pos2(x + 11.0 * u, r.center().y), vec2(22.0 * u, 22.0 * u)),
             icon,

@@ -30,8 +30,8 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$BIN/aarch64-linux-android26-c
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$BIN/llvm-ar"
 export CC_aarch64_linux_android="$BIN/aarch64-linux-android26-clang"
 export AR_aarch64_linux_android="$BIN/llvm-ar"
-cargo build --locked --package effectcraft --lib --target aarch64-linux-android --profile android
-SO="$TARGET/aarch64-linux-android/android/libeffectcraft.so"
+cargo build --locked --package mobicraft --lib --target aarch64-linux-android --profile android
+SO="$TARGET/aarch64-linux-android/android/libmobicraft.so"
 
 mkdir -p "$TMP/classes" "$TMP/dex" "$TMP/apk/lib/arm64-v8a"
 find "$APP/java" -name '*.java' > "$TMP/sources"
@@ -44,8 +44,8 @@ find "$TMP/classes" -name '*.class' > "$TMP/class-list"
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" --replace-version -o "$TMP/apk/base.apk" "$TMP/res.zip"
 
 cp "$TMP/dex/classes.dex" "$TMP/apk/"
-"$BIN/llvm-strip" --strip-unneeded -o "$TMP/apk/lib/arm64-v8a/libeffectcraft.so" "$SO"
-(cd "$TMP/apk" && zip -q base.apk classes.dex lib/arm64-v8a/libeffectcraft.so)
+"$BIN/llvm-strip" --strip-unneeded -o "$TMP/apk/lib/arm64-v8a/libmobicraft.so" "$SO"
+(cd "$TMP/apk" && zip -q base.apk classes.dex lib/arm64-v8a/libmobicraft.so)
 "$TOOLS/zipalign" -f -P 16 4 "$TMP/apk/base.apk" "$TMP/apk/aligned.apk"
 "$TOOLS/apksigner" sign --ks "$MOBICRAFT_KEYSTORE" --ks-key-alias mobicraft --ks-pass env:MOBICRAFT_KEYSTORE_PASS \
   --out "$OUT" "$TMP/apk/aligned.apk"

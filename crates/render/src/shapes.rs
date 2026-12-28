@@ -2,11 +2,12 @@
 //! with the After Effects stacking semantics:
 //!
 //! - path operators (Trim Paths, Round Corners, Offset Paths, Pucker & Bloat, Twist, Zig Zag,
-//!   Wiggle Paths, Merge Paths, Repeater) act on all paths above them in the same group, including
-//!   the paths of nested groups;
+//!   Wiggle Paths, Wiggle Transform, Merge Paths, Repeater) act on all paths above them in the
+//!   same group, including the paths of nested groups;
 //! - paint items (fills, strokes, gradient fills/strokes) paint the paths above them, *as modified
 //!   by every operator in the stack* — a Trim Paths below a Stroke still trims it;
-//! - items higher in the list draw on top;
+//! - items higher in the list draw on top, unless a paint's Composite override places it
+//!   above previous paints in its own group;
 //! - surface items (Front, Bevel, Side, Back) colour those surfaces of the Advanced 3D
 //!   extrusion of every paint in their group and its nested groups (the innermost wins).
 
@@ -17,7 +18,9 @@ use effectcraft_keyframe::{Gradient, Value};
 use effectcraft_path::{BezPath, Cap, FillRule, Join, StrokeStyle, ops, varstroke};
 use effectcraft_project::{Layer, Node, PropGroup};
 use effectcraft_raster::{Image, Mask};
+use effectcraft_text::selectors::{self, Wiggly};
 use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
 
 use crate::eval::EvalCtx;
 
@@ -58,9 +61,22 @@ struct Draw {
     /// Front / Bevel / Side / Back colours of the paint's extrusion (Advanced 3D).
     surfaces: SurfaceColors,
     /// Paint item of the contents group this draw was collected in (as opposed to one bubbled up
-    /// from a nested group). Merge Paths drops only these paints above it (#1174); a group's own
-    /// fill or stroke keeps rendering inside the group.
+    /// from a nested group). A Merge Paths saved before #2175 (Keep Group Paint on) drops only
+    /// these paints above it, as the renderer did then (#1174).
     local: bool,
+    /// Top-level Contents group which owns this paint, when collected under a shape group.
+    group: Option<u64>,
+}
+
+fn push_paint(draws: &mut Vec<Draw>, draw: Draw, above: bool) {
+    // Only previous paints owned by this group are overridden. A nested group's
+    // paint is not a previous local paint; keep existing draws in relative order,
+    // including when a nested group separates two local paints.
+    if above && let Some(index) = draws.iter().position(|d| d.local) {
+        draws.insert(index, draw);
+    } else {
+        draws.push(draw);
+    }
 }
 
 /// Straight RGB colours of an extrusion's surfaces, by [`effectcraft_model::extrude::Surface`]
@@ -185,9 +201,75 @@ fn used_slots(live: &[usize], draws: &[Draw]) -> Vec<usize> {
     v
 }
 
+/// Wiggle Transform: moves the live slots by a random offset of the Transform group's Anchor
+/// Point, Position, Scale and Rotation (the most each one wiggles), changing over time. Its
+/// Wiggles/Second, Correlation, Temporal Phase, Spatial Phase and Random Seed work as the Wiggly
+/// Selector's do, with each Repeater copy (`copy_of`) as one unit: the copies of a Repeater above
+/// the operation move on their own as far as Correlation allows, and the copies of a Repeater
+/// below it move as one. The four transformations of one operation move together.
+fn wiggle_transform(ctx: &EvalCtx, layer: &Layer, g: &PropGroup, arena: &mut [BezPath], live: &[usize], copy_of: &HashMap<usize, usize>, draws: &mut [Draw]) {
+    let Some(tr) = g.sub("transform") else { return };
+    let w = Wiggly {
+        max: 1.0,
+        min: -1.0,
+        wiggles_per_second: ctx.f(layer, g, "speed", 2.0),
+        correlation: ctx.f(layer, g, "correlation", 50.0) / 100.0,
+        temporal_phase: ctx.f(layer, g, "phase", 0.0),
+        spatial_phase: ctx.f(layer, g, "spatialPhase", 0.0),
+        lock_dimensions: false,
+        seed: ctx.f(layer, g, "seed", 0.0).round() as i64 as u64,
+    };
+    let anchor = ctx.v2(layer, tr, "anchor", [0.0; 2]);
+    let pos = ctx.v2(layer, tr, "position", [0.0; 2]);
+    let scale = ctx.v2(layer, tr, "scale", [0.0; 2]);
+    let rot = ctx.f(layer, tr, "rotation", 0.0);
+    let t = layer.layer_time(ctx.time).seconds();
+    let matrix = |k: usize| {
+        let (x, y) = (selectors::wiggly_value(&w, t, k, 0), selectors::wiggly_value(&w, t, k, 1));
+        Mat3::translate(vec2(pos[0] * x, pos[1] * y))
+            * Mat3::rotate_deg(rot * x)
+            * Mat3::scale(vec2(1.0 + scale[0] * x / 100.0, 1.0 + scale[1] * y / 100.0))
+            * Mat3::translate(vec2(-anchor[0] * x, -anchor[1] * y))
+    };
+    let mut by_copy: HashMap<usize, Mat3> = HashMap::new();
+    let mut done: HashSet<usize> = HashSet::new();
+    for &s in live {
+        if !done.insert(s) {
+            continue;
+        }
+        let k = copy_of.get(&s).copied().unwrap_or(0);
+        let m = *by_copy.entry(k).or_insert_with(|| matrix(k));
+        arena[s] = mat_path(&arena[s], &m);
+    }
+    // A paint above the operation whose paths all moved by one matrix moves its gradient and
+    // stroke scale with them, as a group transform does. A paint over copies that moved by
+    // different matrices stays one paint (its fill rule and opacity apply to all of them at once)
+    // and keeps its gradient and stroke scale.
+    for d in draws {
+        let mut ms = d.slots.iter().map(|s| done.contains(s).then(|| by_copy.get(&copy_of.get(s).copied().unwrap_or(0)).copied()).flatten());
+        let Some(Some(m)) = ms.next() else { continue };
+        if ms.all(|x| x == Some(m)) {
+            d.xf = m * d.xf;
+        }
+    }
+}
+
 /// Collect the draws of a contents group and the path slots live at its end (in group space).
 /// `arena` holds every path slot; operators rewrite slots in place.
 fn collect(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Vec<BezPath>) -> (Vec<Draw>, Vec<usize>) {
+    collect_in(ctx, layer, contents, arena, &mut Copies::default())
+}
+
+/// The Repeater copy each path slot belongs to, for Wiggle Transform: `of` maps a slot a Repeater
+/// made to its copy's id (slots no Repeater made are copy 0). Ids are unique across the layer's
+/// groups, so copies made in a nested group stay apart in the groups around it.
+#[derive(Default)]
+struct Copies {
+    of: HashMap<usize, usize>,
+    next: usize,
+}
+
+fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Vec<BezPath>, copy_ids: &mut Copies) -> (Vec<Draw>, Vec<usize>) {
     let mut draws: Vec<Draw> = Vec::new();
     let mut live: Vec<usize> = Vec::new();
     let opacity = |g: &PropGroup| (ctx.f(layer, g, "opacity", 100.0) / 100.0) as f32;
@@ -201,7 +283,20 @@ fn collect(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Vec<B
             "rect" => {
                 let size = ctx.v2(layer, g, "size", [100.0; 2]);
                 let pos = ctx.v2(layer, g, "position", [0.0; 2]);
-                let p = effectcraft_path::rect(size, pos, ctx.f(layer, g, "roundness", 0.0));
+                let p = if ctx.b(layer, g, "perCorner") {
+                    effectcraft_path::rect_radii(
+                        size,
+                        pos,
+                        [
+                            ctx.f(layer, g, "topLeftRoundness", 0.0),
+                            ctx.f(layer, g, "topRightRoundness", 0.0),
+                            ctx.f(layer, g, "bottomRightRoundness", 0.0),
+                            ctx.f(layer, g, "bottomLeftRoundness", 0.0),
+                        ],
+                    )
+                } else {
+                    effectcraft_path::rect(size, pos, ctx.f(layer, g, "roundness", 0.0))
+                };
                 push_shape(ctx, layer, g, p, arena, &mut live);
             }
             "ellipse" => {
@@ -211,16 +306,16 @@ fn collect(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Vec<B
             }
             "star" => {
                 let star = ctx.e(layer, g, "type") == 0;
-                let p = effectcraft_path::polystar(
+                let p = effectcraft_path::polystar(effectcraft_path::Polystar {
                     star,
-                    ctx.f(layer, g, "points", 5.0),
-                    ctx.v2(layer, g, "position", [0.0; 2]),
-                    ctx.f(layer, g, "rotation", 0.0),
-                    ctx.f(layer, g, "innerRadius", 50.0),
-                    ctx.f(layer, g, "outerRadius", 100.0),
-                    ctx.f(layer, g, "innerRoundness", 0.0),
-                    ctx.f(layer, g, "outerRoundness", 0.0),
-                );
+                    points: ctx.f(layer, g, "points", 5.0),
+                    pos: ctx.v2(layer, g, "position", [0.0; 2]),
+                    rotation: ctx.f(layer, g, "rotation", 0.0),
+                    inner: ctx.f(layer, g, "innerRadius", 50.0),
+                    outer: ctx.f(layer, g, "outerRadius", 100.0),
+                    inner_round: ctx.f(layer, g, "innerRoundness", 0.0),
+                    outer_round: ctx.f(layer, g, "outerRoundness", 0.0),
+                });
                 push_shape(ctx, layer, g, p, arena, &mut live);
             }
             "path" => {
@@ -231,7 +326,7 @@ fn collect(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Vec<B
             "fill" => {
                 let mut c = ctx.color(layer, g, "color");
                 c[3] = 1.0;
-                draws.push(Draw {
+                let draw = Draw {
                     paint: Paint::Fill { color: c, rule: rule(ctx, layer, g) },
                     slots: live.clone(),
                     xf: Mat3::IDENTITY,
@@ -239,13 +334,15 @@ fn collect(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Vec<B
                     blend: blend_mode(ctx, layer, g),
                     surfaces: [None; 4],
                     local: true,
-                });
+                    group: None,
+                };
+                push_paint(&mut draws, draw, ctx.e(layer, g, "composite") == 1);
             }
             "stroke" => {
                 let mut c = ctx.color(layer, g, "color");
                 c[3] = 1.0;
                 let style = stroke_style(ctx, layer, g);
-                draws.push(Draw {
+                let draw = Draw {
                     paint: Paint::Stroke { color: c, style },
                     slots: live.clone(),
                     xf: Mat3::IDENTITY,
@@ -253,7 +350,9 @@ fn collect(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Vec<B
                     blend: blend_mode(ctx, layer, g),
                     surfaces: [None; 4],
                     local: true,
-                });
+                    group: None,
+                };
+                push_paint(&mut draws, draw, ctx.e(layer, g, "composite") == 1);
             }
             "gfill" | "gstroke" => {
                 let gr = match ctx.group_value(layer, g, "colors") {
@@ -261,7 +360,7 @@ fn collect(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Vec<B
                     _ => Gradient::default(),
                 };
                 let stroke = (g.match_id == "gstroke").then(|| stroke_style(ctx, layer, g));
-                draws.push(Draw {
+                let draw = Draw {
                     paint: Paint::Gradient {
                         g: gr,
                         radial: ctx.e(layer, g, "type") == 1,
@@ -277,7 +376,9 @@ fn collect(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Vec<B
                     blend: blend_mode(ctx, layer, g),
                     surfaces: [None; 4],
                     local: true,
-                });
+                    group: None,
+                };
+                push_paint(&mut draws, draw, g.match_id == "gstroke" && ctx.e(layer, g, "composite") == 1);
             }
             "trim" => {
                 let (s, e, o) = (ctx.f(layer, g, "start", 0.0), ctx.f(layer, g, "end", 100.0), ctx.f(layer, g, "offset", 0.0));
@@ -324,24 +425,33 @@ fn collect(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Vec<B
                     speed: ctx.f(layer, g, "speed", 2.0),
                     correlation: ctx.f(layer, g, "correlation", 50.0),
                     phase_deg: ctx.f(layer, g, "phase", 0.0),
+                    spatial_phase_deg: ctx.f(layer, g, "spatialPhase", 0.0),
                     seed: ctx.f(layer, g, "seed", 0.0),
                 };
                 let t = layer.layer_time(ctx.time).seconds();
                 apply(arena, &live, |p| ops::wiggle(p, &w, t));
             }
+            "wiggler" => wiggle_transform(ctx, layer, g, arena, &live, &copy_ids.of, &mut draws),
             "merge" => {
                 let mode = ops::MergeMode::from_index(ctx.e(layer, g, "mode"));
                 let input: Vec<BezPath> = live.iter().map(|&i| arena[i].clone()).collect();
                 arena.push(ops::merge(&input, mode));
                 live = vec![arena.len() - 1];
-                // As in After Effects, fills and strokes above a Merge Paths in its group are not
-                // rendered: the merged path is painted by the paint items below it. Paint inside
-                // groups above the merge still renders — it belongs to those groups (#1174).
-                draws.retain(|d| !d.local);
+                // As in After Effects, the merged path replaces its inputs and only the paint items
+                // below it paint it: every draw so far paints inputs of this merge, in its own group
+                // or in the groups above it, so none of them renders (#2175). A Merge Paths saved
+                // before that (Keep Group Paint on, or no such property) keeps the paint inside the
+                // groups above it, so saved artwork renders as it did (#1174).
+                let keep_groups = ctx.group_value(layer, g, effectcraft_project::build::MERGE_KEEP_GROUP_PAINT).is_none_or(|v| v.as_bool());
+                if keep_groups {
+                    draws.retain(|d| !d.local);
+                } else {
+                    draws.clear();
+                }
             }
             "group" => {
                 let Some(inner) = g.sub("contents") else { continue };
-                let (cd, cl) = collect(ctx, layer, inner, arena);
+                let (cd, cl) = collect_in(ctx, layer, inner, arena, copy_ids);
                 let (m, op) = g.sub("transform").map(|t| group_matrix(ctx, layer, t)).unwrap_or((Mat3::IDENTITY, 1.0));
                 for i in used_slots(&cl, &cd) {
                     arena[i] = mat_path(&arena[i], &m);
@@ -350,6 +460,7 @@ fn collect(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Vec<B
                     d.xf = m * d.xf;
                     d.opacity *= op;
                     d.local = false;
+                    d.group = Some(g.uid);
                     draws.push(d);
                 }
                 live.extend(cl);
@@ -378,12 +489,20 @@ fn collect(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Vec<B
                 // Each copy gets its own transformed slots, so operators below the repeater act on
                 // the repeated geometry (copy order: original first).
                 let mut copy_maps: Vec<std::collections::HashMap<usize, usize>> = Vec::with_capacity(n);
+                // Each copy of each earlier copy (a second Repeater) gets an id of its own.
+                let mut ids: HashMap<(usize, usize), usize> = HashMap::new();
                 for i in 0..n {
                     let m = step(i as f64 + offset);
                     let mut map = std::collections::HashMap::new();
                     for &s in &base_slots {
                         arena.push(mat_path(&arena[s], &m));
                         map.insert(s, arena.len() - 1);
+                        let base = copy_ids.of.get(&s).copied().unwrap_or(0);
+                        let id = *ids.entry((i, base)).or_insert_with(|| {
+                            copy_ids.next += 1;
+                            copy_ids.next
+                        });
+                        copy_ids.of.insert(arena.len() - 1, id);
                     }
                     live.extend(base_live.iter().map(|s| map[s]));
                     copy_maps.push(map);
@@ -395,7 +514,10 @@ fn collect(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Vec<B
                 }
                 for i in order {
                     let m = step(i as f64 + offset);
-                    let t = if n > 1 { i as f32 / (n - 1) as f32 } else { 0.0 };
+                    // Copy i's opacity moves 1 / Copies of the way from Start to End Opacity per
+                    // copy, so the last copy stops one step short of End Opacity (After Effects
+                    // 2026, case 709: 3 copies, End Opacity 40 give 100 %, 80 %, 60 %).
+                    let t = if copies > 0.0 { (i as f64 / copies) as f32 } else { 0.0 };
                     let opk = so + (eo - so) * t;
                     let partial = if i + 1 == n && copies.fract() > 0.0 { copies.fract() as f32 } else { 1.0 };
                     for d in &base_draws {
@@ -570,6 +692,35 @@ fn stroke_reach(style: &StrokeStyle, paths: &[BezPath]) -> f64 {
     if joins { style.miter.max(cap) } else { cap }
 }
 
+/// Top-level shape group painted at a point in layer coordinates. Sample one pixel using the
+/// same transformed paths, paint order, fill rules and stroke geometry as the renderer.
+pub fn group_at(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, p: [f64; 2]) -> Option<u64> {
+    if contents.groups().filter(|g| g.enabled && g.match_id == "group").take(2).count() < 2 {
+        return None;
+    }
+    let mut arena = Vec::new();
+    let (draws, _) = collect(ctx, layer, contents, &mut arena);
+    let sample = Mat3::translate(vec2(0.5 - p[0], 0.5 - p[1]));
+    let pixel = PxRect { x0: 0, y0: 0, w: 1, h: 1 };
+    let point = kurbo::Point::new(p[0], p[1]);
+    let draw = draws.iter().filter(|d| d.opacity > 0.0).find(|d| {
+        let paths: Vec<_> = d.slots.iter().map(|&i| arena[i].clone()).filter(|path| !path.elements().is_empty()).collect();
+        if draw_bounds(d, &paths).is_none_or(|b| !b.contains(point)) {
+            return false;
+        }
+        let alpha = match &d.paint {
+            Paint::Fill { color, .. } | Paint::Stroke { color, .. } => color[3],
+            Paint::Gradient { g, radial, start, end, highlight, .. } => {
+                let at = d.xf.inverse().unwrap_or(Mat3::IDENTITY).apply(vec2(p[0], p[1]));
+                let ramp = GradientRamp::new(*radial, *start, *end, *highlight);
+                g.sample(ramp.t(at.x, at.y))[3]
+            }
+        };
+        alpha > 0.0 && draw_coverage(d, &paths, &sample, pixel).data.first().is_some_and(|&coverage| coverage > 0.0)
+    })?;
+    draw.group
+}
+
 /// Local-space visual bounds of a draw, as After Effects' layer bounds (`sourceRectAtTime` with
 /// extents): the path bounds, plus half the stroke width for strokes. No anti-aliasing or miter
 /// padding, so snapping and Align put edges exactly together (#352).
@@ -592,6 +743,12 @@ const BATCH_PIXELS: usize = 8 << 20;
 /// Each draw rasterises and composites only its own pixel rectangle; coverage masks of
 /// consecutive draws are rasterised in parallel, then composited in stacking order.
 pub fn render(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, s: f64) -> Buf {
+    render_in(ctx, layer, contents, s, None)
+}
+
+/// [`render`], only the part of the layer inside `clip` (layer space; the part the output shows,
+/// see `Renderer::raster_clip`).
+pub fn render_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, s: f64, clip: Option<kurbo::Rect>) -> Buf {
     let mut arena = Vec::new();
     let (draws, _) = collect(ctx, layer, contents, &mut arena);
     // Bottom-most draw first.
@@ -608,9 +765,7 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, s: f64) -> Buf
     let Some(b) = resolved.iter().map(|r| r.2).reduce(|a, b| a.union(b)) else { return Buf { img: Image::new(1, 1), offset: [0.0, 0.0], scale: s } };
     // Keep buffers sane for runaway geometry.
     let b = b.intersect(kurbo::Rect::new(-20000.0, -20000.0, 20000.0, 20000.0));
-    let w = ((b.width() * s).ceil() as u32 + 4).clamp(1, 16384);
-    let h = ((b.height() * s).ceil() as u32 + 4).clamp(1, 16384);
-    let offset = [-b.x0 * s + 2.0, -b.y0 * s + 2.0];
+    let Some((w, h, offset)) = crate::text::raster_window(b, s, clip) else { return Buf { img: Image::new(1, 1), offset: [0.0, 0.0], scale: s } };
     let m = Mat3::translate(vec2(offset[0], offset[1])) * Mat3::scale(vec2(s, s));
     let px_rect = |r: kurbo::Rect| -> Option<PxRect> {
         let x0 = (r.x0 * s + offset[0]).floor().max(0.0);
@@ -652,27 +807,6 @@ pub fn render(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, s: f64) -> Buf
 #[cfg(test)]
 mod tests;
 
-/// The filled outlines of a shape layer in layer space with their straight colours (gradient
-/// fills: the colour half way along), without strokes (see [`extrusion_outlines`]).
-pub fn fill_outlines(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup) -> Vec<(Vec<BezPath>, [f32; 4])> {
-    let mut arena = Vec::new();
-    let (draws, _) = collect(ctx, layer, contents, &mut arena);
-    draws
-        .iter()
-        .rev()
-        .filter(|d| d.opacity > 0.0)
-        .filter_map(|d| {
-            let c = match &d.paint {
-                Paint::Fill { color, .. } => *color,
-                Paint::Gradient { g, stroke: None, .. } => g.sample(0.5),
-                _ => return None,
-            };
-            let paths: Vec<BezPath> = d.slots.iter().map(|&i| arena[i].clone()).filter(|p| !p.elements().is_empty()).collect();
-            (!paths.is_empty()).then_some((paths, [c[0], c[1], c[2], c[3] * d.opacity]))
-        })
-        .collect()
-}
-
 /// The painted regions of a shape layer for Advanced 3D extrusion, bottom paint first: fills
 /// (gradient fills: the colour half way along) and strokes, each stroke turned into the region
 /// it covers (outline of the stroke with its width, joins, caps and dashes, overlaps resolved),
@@ -705,6 +839,21 @@ pub fn stroke_region(paths: &[BezPath], style: &StrokeStyle) -> Option<BezPath> 
     let o = effectcraft_path::stroke_outline(paths, style, 1.0)?;
     let r = effectcraft_path::boolean::normalize(&o, FillRule::NonZero);
     (!r.elements().is_empty()).then_some(r)
+}
+
+/// The same painted source bounds used by `render_in`, including stroke/AA padding,
+/// without allocating or painting pixels. Cache-key sampling only needs this geometry.
+pub(crate) fn raster_bounds(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup) -> Option<kurbo::Rect> {
+    let mut arena = Vec::new();
+    let (draws, _) = collect(ctx, layer, contents, &mut arena);
+    draws
+        .iter()
+        .filter(|draw| draw.opacity > 0.0)
+        .filter_map(|draw| {
+            let paths: Vec<BezPath> = draw.slots.iter().filter_map(|&i| arena.get(i).cloned()).filter(|path| !path.elements().is_empty()).collect();
+            draw_bounds(draw, &paths)
+        })
+        .reduce(|a, b| a.union(b))
 }
 
 /// Layer-space visual bounds of a shape layer's painted contents (half the stroke width

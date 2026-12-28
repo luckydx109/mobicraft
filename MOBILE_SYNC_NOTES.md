@@ -1,25 +1,7 @@
-# Mobicraft: synced to the PC version (v0.14.0)
+# Mobicraft: notes on past syncs with the PC version
 
-The engine and every PC crate are the PC version's code, copied as it is. The phone parts were put
-back on top of it. Search the code for `MOBILE-HOOK` and `crate::mobile::active()` to see where the
-phone shell meets PC code.
-
-## What is the PC version, what is the phone's
-
-| Part | Source |
-| --- | --- |
-| `crates/*` (engine, render, effects, gpu, export ...) | PC, unchanged except the three edits below |
-| `crates/ui-egui` | PC, plus `mobile*.rs` and small hooks in `lib.rs`, `panels/viewer.rs`, `panels/timeline.rs`, `icons.rs` |
-| `apps/effectcraft/src/main.rs` and the other desktop files | PC, unchanged |
-| `apps/effectcraft/src/lib.rs`, `storage_access.rs` | phone: `android_main`, permissions, insets, pickers |
-| `apps/effectcraft-android` | phone: manifest, resources, `MainActivity.java` |
-
-Edits to PC code (all small):
-1. `crates/engine/src/media_browser.rs`: Android shared storage (Camera, Pictures, Movies, Downloads, Music).
-2. `crates/export`: HEVC / AV1 / VP9-WebM encoders are behind the cargo feature `extra-codecs`
-   (off here): they are large pure-Rust encoders and the main reason builds were slow.
-   H.264, ProRes, image sequences, GIF and WAV/AIFF export are unchanged.
-3. `crates/ui-egui/Cargo.toml`: `accesskit` is not built for Android.
+How it works today is in [`docs/MOBILE_UI.md`](docs/MOBILE_UI.md): the branch `upstream`,
+`packaging/upstream/sync.sh` and the daily workflow. Below is the history, from 0.13 to 0.14.
 
 ## New in the phone shell
 * Everything is laid out inside the system bars (status bar, navigation bar / gesture area, notch,
@@ -50,6 +32,8 @@ Android NDK 28 / SDK build-tools 35 / platform 36 at the paths at the top of the
 (Android Studio's `jbr`). The APK is written next to the script. On Linux use `packaging/android/build-apk.sh`.
 
 ## Update log
+* 2026-12-28: EffectCraft 0.27.0 brought in as a git merge. The phone shell moved to `apps/mobicraft`, so
+  `apps/effectcraft` is the PC app's own again; `mobile-sync/` and the `extra-codecs` feature are gone.
 * 2026-12-28: the phone UI was rewritten to the design in `design/mobile/`; `docs/MOBILE_UI.md` describes it and replaces the
   UI descriptions above. The app is now Mobicraft (`app.mobicraft.editor`), with its own icon and no ArtCraft branding.
 * Android lessons: use the Activity (`activity_as_ptr`), not the `ndk_context` Application, for insets, pickers and the
@@ -66,7 +50,6 @@ Android NDK 28 / SDK build-tools 35 / platform 36 at the paths at the top of the
 * New: one scrolling strip of timeline controls (Columns, Modes, Search, Graph, Prev Key, Key, Next Key, Twirl, Motion
   Blur, Frame Blend, Shy, Draft 3D, Flowchart); Paint and Puppet tool groups; Layer, Paint, Brushes, Wiggler,
   Smoother, Motion Sketch, Mask Interpolation, Essential Graphics, Footage, Flowchart, Create Nulls in the + panel.
-* **Updating from now on: see `mobile-sync/MOBILE_SYNC_GUIDE.md`** (send a new PC zip + this project's zip).
 
 ## Fixes from the first phone test (buttons that did nothing)
 * The **+ next to the comp tabs** did nothing: `open_page` wrote the page into the shell's state, and `show()` then

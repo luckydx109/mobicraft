@@ -14,7 +14,7 @@ use crate::theme::Tokens;
 use crate::{EffectcraftApp, widgets};
 
 fn picker_id(key: &str) -> Id {
-    Id::new(("m-style-pick", key))
+    Id::unique(("m-style-pick", key))
 }
 
 fn tool_options(app: &mut EffectcraftApp, v: serde_json::Value) {
@@ -238,7 +238,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, u: f32) {
             let r = row(ui, 52.0);
             let br = Rect::from_min_size(pos2(r.min.x + 12.0 * u, r.min.y + 4.0 * u), vec2(r.width() - 24.0 * u, r.height() - 8.0 * u));
             if kit::button(app, ui, br, &format!("Blend Mode: {}", tp.blend.label()), Btn::Secondary, true, &format!("mobile.style.{key}.blend"), u) {
-                ctx.data_mut(|d| d.insert_temp(Id::new("m-style-blend"), key.to_string()));
+                ctx.data_mut(|d| d.insert_temp(Id::unique("m-style-blend"), key.to_string()));
             }
             let r = row(ui, 14.0);
             p.line_segment([pos2(r.min.x + 12.0 * u, r.center().y), pos2(r.max.x - 12.0 * u, r.center().y)], Stroke::new(1.0, t.separator));
@@ -314,7 +314,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, u: f32) {
     });
 
     // The blend modes, over the panel.
-    if let Some(key) = ctx.data(|d| d.get_temp::<String>(Id::new("m-style-blend"))) {
+    if let Some(key) = ctx.data(|d| d.get_temp::<String>(Id::unique("m-style-blend"))) {
         let tp = if key == "fill" { app.session.state.shape_tool.fill.clone() } else { app.session.state.shape_tool.stroke.clone() };
         let bounds = ctx.content_rect();
         let size = vec2((bounds.width() - 32.0 * u).min(320.0 * u), (bounds.height() * 0.7).min(600.0 * u));
@@ -338,7 +338,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, u: f32) {
         }
         if close {
             ctx.data_mut(|d| {
-                d.remove::<String>(Id::new("m-style-blend"));
+                d.remove::<String>(Id::unique("m-style-blend"));
             });
         }
     }

@@ -31,3 +31,7 @@ apps/effectcraft-android/.gradle/
 /dist
 /log
 plan/
+__pycache__/
+
+# After Effects test corpus fetched by `cargo xtask aep-corpus`
+/corpus/

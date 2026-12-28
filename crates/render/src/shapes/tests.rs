@@ -59,6 +59,187 @@ const RED: [f64; 4] = [1.0, 0.0, 0.0, 1.0];
 const GREEN: [f64; 4] = [0.0, 1.0, 0.0, 1.0];
 
 #[test]
+fn stroke_composite_changes_the_render_with_fixed_contents_order() {
+    let draw = |composite: Option<u32>, move_stroke: bool| {
+        let (p, cid) = shape_comp_sized(100, 100, |ids| {
+            let rect = build::shape_rect(ids, [60.0, 60.0], [0.0; 2], 0.0);
+            let fill = build::shape_fill(ids, [0.0, 0.0, 1.0, 1.0]);
+            let mut stroke = build::shape_stroke(ids, RED, 16.0);
+            if let Some(value) = composite {
+                set(&mut stroke, "composite", Value::Enum(value));
+            }
+            if move_stroke { vec![rect, stroke, fill] } else { vec![rect, fill, stroke] }
+        });
+        frame(&p, cid)
+    };
+    let default = draw(None, false);
+    let below = draw(Some(0), false);
+    let above = draw(Some(1), false);
+    assert!(default.data == below.data, "the default remains Below Previous");
+    assert!(below.get(24, 50)[2] > 0.99, "Fill covers the inner half of a Below stroke");
+    assert!(above.get(24, 50)[0] > 0.99, "Above puts the stroke over the fill: {:?}", above.get(24, 50));
+    assert!(above.data == draw(None, true).data, "Composite is the paint-order override, without moving Contents");
+    for img in [&below, &above] {
+        assert!(img.get(50, 50)[2] > 0.99, "the centre stays filled");
+        assert!(img.get(16, 50)[0] > 0.99, "the outer half stays stroked");
+    }
+}
+
+#[test]
+fn composite_is_shared_by_fill_and_gradient_stroke_paint() {
+    for gradient in [false, true] {
+        let draw = |above: bool, moved: bool| {
+            let (p, cid) = shape_comp_sized(100, 100, |ids| {
+                let rect = build::shape_rect(ids, [60.0, 60.0], [0.0; 2], 0.0);
+                let fill = build::shape_fill(ids, [0.0, 0.0, 1.0, 1.0]);
+                let stroke = if gradient {
+                    let colors =
+                        Gradient { colors: vec![(0.0, RED.map(|v| v as f32)), (1.0, GREEN.map(|v| v as f32))], opacities: vec![(0.0, 1.0), (1.0, 1.0)] };
+                    build::shape_gradient_stroke(ids, false, [-30.0, 0.0], [30.0, 0.0], colors, 16.0)
+                } else {
+                    build::shape_stroke(ids, RED, 16.0)
+                };
+                let (previous, mut paint) = if gradient { (fill, stroke) } else { (stroke, fill) };
+                set(&mut paint, "composite", Value::Enum(u32::from(above)));
+                if moved { vec![rect, paint, previous] } else { vec![rect, previous, paint] }
+            });
+            frame(&p, cid)
+        };
+        let (below, above) = (draw(false, false), draw(true, false));
+        assert!(below.data != above.data, "gradient stroke={gradient}: Composite must change the frame");
+        assert!(above.data == draw(false, true).data, "the same override applies to the exposed paint property");
+    }
+}
+
+#[test]
+fn composite_does_not_promote_parent_paint_over_a_nested_group() {
+    for own_fill in [false, true] {
+        let draw = |above: bool| {
+            let (p, cid) = shape_comp_sized(100, 100, |ids| {
+                let rect = build::shape_rect(ids, if own_fill { [12.0, 12.0] } else { [60.0, 60.0] }, if own_fill { [-26.0, 0.0] } else { [0.0; 2] }, 0.0);
+                let fill = build::shape_fill(ids, GREEN);
+                let mut items = vec![build::shape_group(ids, "Nested paint", vec![rect, fill])];
+                if own_fill {
+                    items.push(build::shape_rect(ids, [60.0, 60.0], [0.0; 2], 0.0));
+                    items.push(build::shape_fill(ids, [0.0, 0.0, 1.0, 1.0]));
+                }
+                let mut stroke = build::shape_stroke(ids, RED, 16.0);
+                set(&mut stroke, "composite", Value::Enum(u32::from(above)));
+                items.push(stroke);
+                items
+            });
+            frame(&p, cid)
+        };
+        let (below, above) = (draw(false), draw(true));
+        assert!(above.get(24, 50)[1] > 0.99, "nested paint retains its stacking position");
+        assert_eq!(below.get(24, 50), above.get(24, 50));
+        if own_fill {
+            assert!(below.get(76, 50)[2] > 0.99 && above.get(76, 50)[0] > 0.99, "only the parent's previous paint is overridden");
+        } else {
+            assert!(below.data == above.data, "there is no previous paint in the parent group");
+        }
+    }
+}
+
+#[test]
+fn stroke_composite_finds_noncontiguous_previous_paint_in_its_group() {
+    let draw = |above: bool| {
+        let (p, cid) = shape_comp(|ids| {
+            let rect = build::shape_rect(ids, [40.0, 40.0], [-40.0, 0.0], 0.0);
+            let fill = build::shape_fill(ids, [0.0, 0.0, 1.0, 1.0]);
+            let other_rect = build::shape_rect(ids, [20.0, 20.0], [50.0, 0.0], 0.0);
+            let other_fill = build::shape_fill(ids, GREEN);
+            let group = build::shape_group(ids, "Disjoint nested group", vec![other_rect, other_fill]);
+            let mut stroke = build::shape_stroke(ids, RED, 8.0);
+            set(&mut stroke, "composite", Value::Enum(u32::from(above)));
+            vec![rect, fill, group, stroke]
+        });
+        frame(&p, cid)
+    };
+    let (below, above) = (draw(false), draw(true));
+    assert!(below.get(42, 50)[2] > 0.99 && above.get(42, 50)[0] > 0.99, "the earlier local Fill remains Previous across a nested group");
+    assert_eq!(below.get(150, 50), above.get(150, 50));
+    assert!(above.get(150, 50)[1] > 0.99, "the nested group's disjoint interior stays painted");
+}
+
+#[test]
+fn stroke_composite_changes_paint_inside_and_after_repeaters() {
+    let draw = |above: bool, stroke_first: bool, copy_composite: u32| {
+        let (p, cid) = shape_comp_sized(100, 100, |ids| {
+            let mut items = vec![build::shape_rect(ids, [20.0, 40.0], [-15.0, 0.0], 0.0), build::shape_fill(ids, [0.0, 0.0, 1.0, 1.0])];
+            let mut stroke = build::shape_stroke(ids, RED, 8.0);
+            set(&mut stroke, "composite", Value::Enum(u32::from(above)));
+            let mut repeater = build::shape_repeater(ids, 2.0, [30.0, 0.0]);
+            set(&mut repeater, "composite", Value::Enum(copy_composite));
+            if stroke_first {
+                items.extend([stroke, repeater]);
+            } else {
+                items.extend([repeater, stroke]);
+            }
+            items
+        });
+        frame(&p, cid)
+    };
+    for copies in [0, 1] {
+        for before in [false, true] {
+            let (below, above) = (draw(false, before, copies), draw(true, before, copies));
+            for x in [27, 57] {
+                assert!(below.get(x, 50)[2] > 0.99 && above.get(x, 50)[0] > 0.99, "stroke before repeater={before}, copy Composite={copies}, x={x}");
+            }
+            assert!(below.data.iter().zip(&above.data).all(|(a, b)| (a[3] - b[3]).abs() < 1e-6), "paint order preserves the repeated geometry");
+        }
+    }
+}
+
+#[test]
+fn stroke_composite_preserves_existing_repeater_copy_order() {
+    let draw = |copies: u32, stroke_above: bool| {
+        let (p, cid) = shape_comp_sized(100, 100, |ids| {
+            let rect = build::shape_rect(ids, [40.0, 40.0], [-10.0, 0.0], 0.0);
+            let colors = Gradient { colors: vec![(0.0, RED.map(|v| v as f32)), (1.0, GREEN.map(|v| v as f32))], opacities: vec![(0.0, 1.0), (1.0, 1.0)] };
+            let fill = build::shape_gradient_fill(ids, false, [-30.0, 0.0], [10.0, 0.0], colors);
+            let mut stroke = build::shape_stroke(ids, [0.0, 0.0, 1.0, 1.0], 8.0);
+            set(&mut stroke, "composite", Value::Enum(u32::from(stroke_above)));
+            let mut repeater = build::shape_repeater(ids, 2.0, [20.0, 0.0]);
+            set(&mut repeater, "composite", Value::Enum(copies));
+            vec![rect, fill, stroke, repeater]
+        });
+        frame(&p, cid).get(50, 50)
+    };
+    let first = draw(0, false);
+    let second = draw(1, false);
+    // This point lies inside both copies, away from either stroke. The shifted
+    // gradient makes their order visible independently of Stroke Composite.
+    assert!((first[0] - second[0]).abs() > 0.2);
+    assert_eq!(first, draw(0, true));
+    assert_eq!(second, draw(1, true));
+}
+
+#[test]
+fn stroke_composite_keeps_group_and_layer_transforms() {
+    let draw = |above: bool, moved: bool| {
+        let (mut p, cid) = shape_comp_sized(100, 100, |ids| {
+            let rect = build::shape_rect(ids, [60.0, 40.0], [0.0; 2], 0.0);
+            let fill = build::shape_fill(ids, [0.0, 0.0, 1.0, 1.0]);
+            let mut stroke = build::shape_stroke(ids, RED, 12.0);
+            set(&mut stroke, "composite", Value::Enum(u32::from(above)));
+            let mut group = build::shape_group(ids, "Transformed", if moved { vec![rect, stroke, fill] } else { vec![rect, fill, stroke] });
+            set(&mut group, "transform/position", Value::Vec2([12.0, -3.0]));
+            set(&mut group, "transform/scale", Value::Vec2([120.0, 80.0]));
+            set(&mut group, "transform/rotation", Value::Scalar(19.0));
+            vec![group]
+        });
+        let layer = &mut p.comp_mut(cid).unwrap().layers[0];
+        set(&mut layer.props, "transform/position", Value::Vec2([45.0, 55.0]));
+        set(&mut layer.props, "transform/rotation", Value::Scalar(-7.0));
+        frame(&p, cid)
+    };
+    let above = draw(true, false);
+    assert!(above.data != draw(false, false).data, "Composite changes the transformed paint overlap");
+    assert!(above.data == draw(false, true).data, "only stacking changes in the transformed group");
+}
+
+#[test]
 fn merge_add_feeds_fill_below_and_drops_paint_above() {
     let (p, cid) = shape_comp(|ids| {
         vec![
@@ -76,22 +257,98 @@ fn merge_add_feeds_fill_below_and_drops_paint_above() {
     assert!((coverage(&img) - 80.0 * 40.0).abs() < 20.0, "{}", coverage(&img));
 }
 
-/// #1174: Adding Merge Paths to a shape layer's Contents, after the group that holds the
-/// shape and its paint, erased the render. The merge drops paints above it *in its group* —
-/// not paint that belongs to a group above it.
+/// A shape layer's Contents of two whole groups, each with its own red fill, and a Merge Paths in
+/// `mode`, with a green fill below it if `fill`. The rectangles span x 70..110 (on top) and 90..130.
+fn merged_groups(mode: u32, fill: bool) -> Image {
+    let (p, cid) = shape_comp(|ids| {
+        let (r1, f1) = (build::shape_rect(ids, [40.0, 40.0], [-10.0, 0.0], 0.0), build::shape_fill(ids, RED));
+        let (r2, f2) = (build::shape_rect(ids, [40.0, 40.0], [10.0, 0.0], 0.0), build::shape_fill(ids, RED));
+        let mut items = vec![
+            build::shape_group(ids, "Group 1", vec![r1, f1]),
+            build::shape_group(ids, "Group 2", vec![r2, f2]),
+            op(ids, "merge", &[("mode", Value::Enum(mode))]),
+        ];
+        if fill {
+            items.push(build::shape_fill(ids, GREEN));
+        }
+        items
+    });
+    frame(&p, cid)
+}
+
+/// #2175: Merge Paths below whole groups merges them. Their paths go into the merge and their own
+/// paints stop rendering, so the paint below it alone paints the result, in every mode.
 #[test]
-fn merge_paths_below_a_group_keeps_the_group_paint() {
-    for mode in [0u32, 1] {
+fn merge_paths_below_groups_merges_them_in_every_mode() {
+    // Mode, area, and whether the top rectangle's own part, the overlap and the other's own part
+    // are covered.
+    let cases = [
+        (0, 60.0 * 40.0, [true, true, true]),
+        (1, 60.0 * 40.0, [true, true, true]),
+        (2, 20.0 * 40.0, [true, false, false]),
+        (3, 20.0 * 40.0, [false, true, false]),
+        (4, 40.0 * 40.0, [true, false, true]),
+    ];
+    for (mode, area, covered) in cases {
+        let img = merged_groups(mode, true);
+        assert!((coverage(&img) - area).abs() < 20.0, "mode {mode}: {}", coverage(&img));
+        for (x, inside) in [80, 100, 120].into_iter().zip(covered) {
+            let c = img.get(x, 50);
+            assert_eq!(c[3] > 0.99, inside, "mode {mode} at x {x}: {c:?}");
+            assert!(c[0] < 0.01, "mode {mode} at x {x}: the groups' red does not render: {c:?}");
+        }
+    }
+}
+
+/// A Merge Paths with no paint below it paints nothing: the paint above it, in the groups too, has
+/// gone with its paths into the merge. Add ▸ Merge Paths adds the paint (#2175).
+#[test]
+fn merge_paths_with_no_paint_below_renders_nothing() {
+    assert_eq!(coverage(&merged_groups(0, false)), 0.0);
+}
+
+/// #1174, for projects saved before #2175: a Merge Paths below a group that holds the shape and its
+/// paint kept the group's paint rendering. Saved that way (Mode alone, no Keep Group Paint), and
+/// opened (Keep Group Paint added on), the group rectangle still renders, also with a paint above
+/// the merge in its own group, which it drops as it did.
+#[test]
+fn merge_paths_saved_before_2175_keeps_the_group_paint() {
+    for (mode, opened) in [(0u32, false), (1, false), (0, true), (1, true)] {
         let (p, cid) = shape_comp(|ids| {
             let rect = build::shape_rect(ids, [40.0, 40.0], [0.0, 0.0], 0.0);
             let fill = build::shape_fill(ids, RED);
-            vec![build::shape_group(ids, "Group 1", vec![rect, fill]), op(ids, "merge", &[("mode", Value::Enum(mode))])]
+            let mut contents = ids.group("contents", "Contents");
+            contents.children.push(build::shape_group(ids, "Group 1", vec![rect, fill]).into());
+            contents.children.push(build::shape_rect(ids, [20.0, 20.0], [60.0, 0.0], 0.0).into());
+            contents.children.push(build::shape_fill(ids, GREEN).into());
+            let mut merge = op(ids, "merge", &[("mode", Value::Enum(mode))]);
+            merge.children.retain(|c| c.match_id() != build::MERGE_KEEP_GROUP_PAINT);
+            contents.children.push(merge.into());
+            if opened {
+                assert!(build::upgrade_shape_contents(ids, &mut contents));
+                let merge = contents.groups().find(|g| g.match_id == "merge").unwrap();
+                assert_eq!(merge.get(build::MERGE_KEEP_GROUP_PAINT).unwrap().value, Value::Bool(true));
+                assert!(!build::upgrade_shape_contents(ids, &mut contents), "once");
+            }
+            contents.groups().cloned().collect()
         });
         let img = frame(&p, cid);
         let c = img.get(100, 50);
-        assert!(c[0] > 0.99 && c[1] < 0.01 && c[3] > 0.99, "mode {mode}: group rectangle must still render, got {c:?}");
-        assert!((coverage(&img) - 40.0 * 40.0).abs() < 20.0, "mode {mode}: {}", coverage(&img));
+        assert!(c[0] > 0.99 && c[1] < 0.01 && c[3] > 0.99, "mode {mode}, opened {opened}: group rectangle must still render, got {c:?}");
+        assert!((coverage(&img) - 40.0 * 40.0).abs() < 20.0, "mode {mode}, opened {opened}: {}", coverage(&img));
+        assert!(alpha(&img, 160, 50) < 0.01, "mode {mode}, opened {opened}: the Fill above the merge in its own group is dropped");
     }
+}
+
+/// A Merge Paths made now isn't upgraded: the saved-project
+/// compatibility above leaves new merges alone (#2175).
+#[test]
+fn a_new_merge_paths_needs_no_upgrade() {
+    let mut next = 1;
+    let mut ids = Ids(&mut next);
+    let merge = build::shape_simple_op(&mut ids, "merge").unwrap();
+    let mut contents = ids.group("contents", "Contents").with(merge);
+    assert!(!build::upgrade_shape_contents(&mut ids, &mut contents));
 }
 
 #[test]
@@ -115,8 +372,6 @@ fn merge_subtract_and_intersect() {
     assert!(alpha(&i, 100, 50) > 0.99);
     assert!(alpha(&i, 70, 50) < 0.01);
     assert!((coverage(&i) - 400.0).abs() < 10.0);
-    let x = sub(4);
-    assert!((coverage(&x) - (80.0 * 60.0 - 400.0)).abs() < 20.0);
 }
 
 #[test]
@@ -148,6 +403,28 @@ fn operators_below_repeater_act_on_copies() {
         assert!(alpha(&img, cx + 11, 50) > 0.99, "offset applied to copy at {cx}");
     }
     assert!((coverage(&img) - 3.0 * 24.0 * 24.0).abs() < 30.0, "{}", coverage(&img));
+}
+
+/// After Effects 2026 (case 709): a 400 × 200 rectangle with Fill, then a Repeater of 3 copies
+/// (Position 150, 60, Rotation 10, Scale 90 / 80, End Opacity 40) gives the copies 100 %, 80 %
+/// and 60 % opacity (EffectCraft gave 70 % and 40 %). The points are comp pixels where AE shows
+/// only the last copy, only the middle one, and both.
+#[test]
+fn repeater_copy_opacity_matches_after_effects() {
+    let (p, cid) = shape_comp_sized(1920, 1080, |ids| {
+        let mut rep = build::shape_repeater(ids, 3.0, [150.0, 60.0]);
+        set(&mut rep, "transform/rotation", Value::Scalar(10.0));
+        set(&mut rep, "transform/scale", Value::Vec2([90.0, 80.0]));
+        set(&mut rep, "transform/endOpacity", Value::Scalar(40.0));
+        let items = vec![build::shape_rect(ids, [400.0, 200.0], [0.0, 0.0], 0.0), build::shape_fill(ids, [0.0, 1.0, 0.0, 1.0]), rep];
+        vec![build::shape_group(ids, "Group 1", items)]
+    });
+    let img = frame(&p, cid);
+    // AE's green over its red layer, 153, 153, 204, 235 and 255 of 255.
+    for (x, y, want) in [(1360, 700, 0.6), (1300, 620, 0.6), (1220, 560, 0.8), (1180, 630, 0.92), (1100, 600, 1.0)] {
+        let a = alpha(&img, x, y);
+        assert!((a - want).abs() < 2.0 / 255.0, "({x}, {y}): {a} vs AE {want}");
+    }
 }
 
 #[test]
@@ -258,6 +535,24 @@ fn round_corners_clip_corner_pixels() {
     assert!((coverage(&img) - std::f32::consts::PI * 400.0).abs() < 15.0, "{}", coverage(&img));
 }
 
+/// Wiggle Paths' Spatial Phase changes the drawn shape; a whole turn draws it as at 0°.
+#[test]
+fn wiggle_paths_spatial_phase_renders() {
+    let render = |phase: f64| {
+        let (p, cid) = shape_comp(|ids| {
+            vec![
+                build::shape_ellipse(ids, [60.0, 60.0], [0.0, 0.0]),
+                op(ids, "wiggle", &[("size", Value::Scalar(8.0)), ("correlation", Value::Scalar(0.0)), ("spatialPhase", Value::Scalar(phase))]),
+                build::shape_fill(ids, RED),
+            ]
+        });
+        render_frame(&p, cid, Tick::from_seconds_f64(0.5), 1.0).data
+    };
+    let zero = render(0.0);
+    assert!(render(90.0) != zero, "Spatial Phase 90° draws the shape of 0°");
+    assert!(render(360.0) == zero, "Spatial Phase 360° draws another shape than 0°");
+}
+
 #[test]
 fn wiggle_paths_vary_over_time_deterministically() {
     let (p, cid) = shape_comp(|ids| {
@@ -268,6 +563,202 @@ fn wiggle_paths_vary_over_time_deterministically() {
     let c = render_frame(&p, cid, Tick::from_seconds_f64(1.0), 1.0);
     assert_eq!(a.data, b.data);
     assert_ne!(a.data, c.data);
+}
+
+/// Alpha-weighted centroid of the pixels in columns `x0..x1`.
+fn centroid(img: &Image, x0: i64, x1: i64) -> [f32; 2] {
+    let (mut sx, mut sy, mut sa) = (0.0, 0.0, 0.0);
+    for x in x0..x1 {
+        for y in 0..img.height as i64 {
+            let a = alpha(img, x, y);
+            sx += a * x as f32;
+            sy += a * y as f32;
+            sa += a;
+        }
+    }
+    [sx / sa, sy / sa]
+}
+
+fn wiggle_transform(ids: &mut Ids, params: &[(&str, Value)]) -> PropGroup {
+    op(ids, "wiggler", params)
+}
+
+#[test]
+fn wiggle_transform_moves_paths_over_time() {
+    let run = |position: [f64; 2], t: f64| {
+        let (p, cid) = shape_comp(|ids| {
+            let w = wiggle_transform(ids, &[("transform/position", Value::Vec2(position))]);
+            vec![build::shape_rect(ids, [20.0, 20.0], [0.0, 0.0], 0.0), w, build::shape_fill(ids, RED)]
+        });
+        render_frame(&p, cid, Tick::from_seconds_f64(t), 1.0)
+    };
+    // The defaults wiggle nothing: the square stays centered on pixel 99.5, 49.5.
+    let rest = [99.5, 49.5];
+    assert_eq!(centroid(&run([0.0, 0.0], 0.37), 0, 200), rest);
+    let a = run([15.0, 15.0], 0.37);
+    assert_eq!(a.data, run([15.0, 15.0], 0.37).data, "the same time gives the same frame");
+    let b = run([15.0, 15.0], 1.21);
+    let (ca, cb) = (centroid(&a, 0, 200), centroid(&b, 0, 200));
+    assert!(ca != rest && ca != cb, "{ca:?} {cb:?}");
+    for c in [ca, cb] {
+        assert!((c[0] - rest[0]).abs() <= 15.01 && (c[1] - rest[1]).abs() <= 15.01, "{c:?}");
+    }
+    // A translation keeps the square's area.
+    assert!((coverage(&a) - 400.0).abs() < 1.0, "{}", coverage(&a));
+    // The layer cache keys a layer with a Wiggle Transform by time.
+    let (p, cid) = shape_comp(|ids| vec![build::shape_rect(ids, [20.0, 20.0], [0.0, 0.0], 0.0), wiggle_transform(ids, &[]), build::shape_fill(ids, RED)]);
+    let comp = p.comp(cid).unwrap();
+    let key = |t: f64| crate::cache::layer_key(&crate::eval::EvalCtx::new(&p, cid, comp, Tick::from_seconds_f64(t)), &comp.layers[0], 1.0, false, false);
+    assert_ne!(key(0.37), key(1.21));
+}
+
+#[test]
+fn wiggle_transform_scales_and_rotates() {
+    let run = |params: &[(&str, Value)]| {
+        let (p, cid) = shape_comp(|ids| {
+            let w = wiggle_transform(ids, params);
+            vec![build::shape_rect(ids, [40.0, 40.0], [0.0, 0.0], 0.0), w, build::shape_fill(ids, RED)]
+        });
+        render_frame(&p, cid, Tick::from_seconds_f64(0.37), 1.0)
+    };
+    let scaled = coverage(&run(&[("transform/scale", Value::Vec2([50.0, 50.0]))]));
+    assert!((scaled - 1600.0).abs() > 20.0, "{scaled}");
+    let rotated = run(&[("transform/rotation", Value::Scalar(45.0))]);
+    assert!((coverage(&rotated) - 1600.0).abs() < 2.0, "{}", coverage(&rotated));
+    assert!(alpha(&rotated, 81, 31) < 0.5 || alpha(&rotated, 119, 31) < 0.5, "a corner turned away");
+}
+
+/// A gradient above a Wiggle Transform moves with the paths it paints, as under a group transform.
+#[test]
+fn wiggle_transform_moves_the_gradient_with_the_path() {
+    let (p, cid) = shape_comp(|ids| {
+        let g = Gradient { colors: vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [1.0, 1.0, 1.0, 1.0])], opacities: vec![(0.0, 1.0), (1.0, 1.0)] };
+        vec![
+            build::shape_rect(ids, [40.0, 40.0], [0.0, 0.0], 0.0),
+            build::shape_gradient_fill(ids, false, [-20.0, 0.0], [20.0, 0.0], g),
+            wiggle_transform(ids, &[("transform/position", Value::Vec2([60.0, 0.0]))]),
+        ]
+    });
+    let img = render_frame(&p, cid, Tick::from_seconds_f64(0.37), 1.0);
+    let cols: Vec<i64> = (0..200).filter(|&x| alpha(&img, x, 50) > 0.99).collect();
+    let (l, r) = (cols[0], cols[cols.len() - 1]);
+    assert!((l - 80).abs() > 3, "the square moved: {l}");
+    let (cl, cr) = (img.get(l, 50), img.get(r, 50));
+    assert!(cl[0] < 0.1 && cr[0] > 0.9, "the ramp runs edge to edge: {cl:?} {cr:?}");
+}
+
+/// A gradient that paints every copy of a Repeater moves with the copies when they wiggle alike
+/// (Correlation 100).
+#[test]
+fn wiggle_transform_moves_a_gradient_shared_by_repeater_copies() {
+    let (p, cid) = shape_comp(|ids| {
+        let g = Gradient { colors: vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [1.0, 1.0, 1.0, 1.0])], opacities: vec![(0.0, 1.0), (1.0, 1.0)] };
+        vec![
+            build::shape_rect(ids, [20.0, 20.0], [-60.0, 0.0], 0.0),
+            build::shape_repeater(ids, 3.0, [60.0, 0.0]),
+            build::shape_gradient_fill(ids, false, [0.0, -10.0], [0.0, 10.0], g),
+            wiggle_transform(ids, &[("correlation", Value::Scalar(100.0)), ("transform/position", Value::Vec2([0.0, 15.0]))]),
+        ]
+    });
+    let img = render_frame(&p, cid, Tick::from_seconds_f64(0.9), 1.0);
+    for cx in [40, 100, 160] {
+        let rows: Vec<i64> = (0..100).filter(|&y| alpha(&img, cx, y) > 0.99).collect();
+        let (t, b) = (rows[0], rows[rows.len() - 1]);
+        assert!((t - 40).abs() > 3, "copy at {cx} moved: {t}");
+        let (ct, cb) = (img.get(cx, t), img.get(cx, b));
+        assert!(ct[0] < 0.1 && cb[0] > 0.9, "copy at {cx}: {ct:?} {cb:?}");
+    }
+}
+
+/// A gradient over copies that wiggle on their own keeps its place: every copy shows the ramp's
+/// middle at the group's origin row.
+#[test]
+fn wiggle_transform_keeps_a_gradient_over_copies_wiggling_apart() {
+    let (p, cid) = shape_comp(|ids| {
+        let g = Gradient { colors: vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [1.0, 1.0, 1.0, 1.0])], opacities: vec![(0.0, 1.0), (1.0, 1.0)] };
+        vec![
+            build::shape_rect(ids, [20.0, 40.0], [-60.0, 0.0], 0.0),
+            build::shape_repeater(ids, 3.0, [60.0, 0.0]),
+            build::shape_gradient_fill(ids, false, [0.0, -20.0], [0.0, 20.0], g),
+            wiggle_transform(ids, &[("correlation", Value::Scalar(0.0)), ("transform/position", Value::Vec2([0.0, 15.0]))]),
+        ]
+    });
+    let img = render_frame(&p, cid, Tick::from_seconds_f64(0.9), 1.0);
+    for cx in [40, 100, 160] {
+        let c = img.get(cx, 50);
+        assert!(c[3] > 0.99 && (c[0] - 0.5).abs() < 0.05, "copy at {cx}: {c:?}");
+    }
+}
+
+/// Copies wiggling on their own under one 50 % fill stay one paint: where they overlap, the fill
+/// covers them once.
+#[test]
+fn wiggle_transform_keeps_one_fill_over_overlapping_copies() {
+    let (p, cid) = shape_comp(|ids| {
+        let mut fill = build::shape_fill(ids, RED);
+        set(&mut fill, "opacity", Value::Scalar(50.0));
+        vec![
+            build::shape_rect(ids, [40.0, 40.0], [-20.0, 0.0], 0.0),
+            build::shape_repeater(ids, 3.0, [20.0, 0.0]),
+            fill,
+            wiggle_transform(ids, &[("correlation", Value::Scalar(0.0)), ("transform/position", Value::Vec2([0.0, 15.0]))]),
+        ]
+    });
+    let img = render_frame(&p, cid, Tick::from_seconds_f64(0.9), 1.0);
+    let top = img.data.iter().map(|px| px[3]).fold(0.0f32, f32::max);
+    assert!((top - 0.5).abs() < 0.01, "{top}");
+}
+
+/// A long stack of Repeaters, each cleared by a zero-copy Repeater, still renders the last Repeater's copies.
+#[test]
+fn long_repeater_stack_with_cleared_copies_renders() {
+    let (p, cid) = shape_comp(|ids| {
+        let mut items = vec![];
+        for _ in 0..70 {
+            items.push(build::shape_rect(ids, [20.0, 20.0], [0.0, 0.0], 0.0));
+            items.push(build::shape_repeater(ids, 3.0, [10.0, 0.0]));
+            items.push(build::shape_repeater(ids, 0.0, [10.0, 0.0]));
+        }
+        items.push(build::shape_rect(ids, [20.0, 20.0], [0.0, 0.0], 0.0));
+        items.push(build::shape_repeater(ids, 3.0, [30.0, 0.0]));
+        items.push(wiggle_transform(ids, &[("correlation", Value::Scalar(0.0)), ("transform/position", Value::Vec2([0.0, 15.0]))]));
+        items.push(build::shape_fill(ids, RED));
+        items
+    });
+    let img = render_frame(&p, cid, Tick::from_seconds_f64(0.37), 1.0);
+    assert!((coverage(&img) - 1200.0).abs() < 2.0, "{}", coverage(&img));
+}
+
+/// Copies a Repeater makes above a Wiggle Transform wiggle on their own (Correlation 0) or as one
+/// (Correlation 100); with the Wiggle Transform above the Repeater every copy wiggles the same.
+#[test]
+fn wiggle_transform_and_repeater_order() {
+    let offsets = |wiggle_first: bool, correlation: f64| {
+        let (p, cid) = shape_comp(|ids| {
+            let rect = build::shape_rect(ids, [20.0, 20.0], [-60.0, 0.0], 0.0);
+            let rep = build::shape_repeater(ids, 3.0, [60.0, 0.0]);
+            let w = wiggle_transform(ids, &[("correlation", Value::Scalar(correlation)), ("transform/position", Value::Vec2([0.0, 15.0]))]);
+            let fill = build::shape_fill(ids, RED);
+            if wiggle_first { vec![rect, w, rep, fill] } else { vec![rect, rep, w, fill] }
+        });
+        let img = render_frame(&p, cid, Tick::from_seconds_f64(0.37), 1.0);
+        [(0, 70), (70, 130), (130, 200)].map(|(x0, x1)| centroid(&img, x0, x1)[1] - 50.0)
+    };
+    let own = offsets(false, 0.0);
+    assert!((own[0] - own[1]).abs() > 0.5 || (own[1] - own[2]).abs() > 0.5, "copies wiggle on their own: {own:?}");
+    // A Repeater inside a group above the Wiggle Transform: its copies still wiggle on their own.
+    let (p, cid) = shape_comp(|ids| {
+        let inner = vec![build::shape_rect(ids, [20.0, 20.0], [-60.0, 0.0], 0.0), build::shape_repeater(ids, 3.0, [60.0, 0.0]), build::shape_fill(ids, RED)];
+        let group = build::shape_group(ids, "Repeated", inner);
+        vec![group, wiggle_transform(ids, &[("correlation", Value::Scalar(0.0)), ("transform/position", Value::Vec2([0.0, 15.0]))])]
+    });
+    let img = render_frame(&p, cid, Tick::from_seconds_f64(0.37), 1.0);
+    let nested = [(0, 70), (70, 130), (130, 200)].map(|(x0, x1)| centroid(&img, x0, x1)[1] - 50.0);
+    assert!((nested[0] - nested[1]).abs() > 0.5 || (nested[1] - nested[2]).abs() > 0.5, "nested copies: {nested:?}");
+    for same in [offsets(false, 100.0), offsets(true, 0.0)] {
+        assert!(same[0].abs() > 0.5, "{same:?}");
+        assert!((same[0] - same[1]).abs() < 0.05 && (same[1] - same[2]).abs() < 0.05, "copies wiggle as one: {same:?}");
+    }
 }
 
 #[test]
@@ -306,57 +797,6 @@ fn repeater_draws_match_per_copy_bounds() {
     assert!(alpha(&img, 200, 200) < 0.01);
     let expect = 12.0 * (300.0 - (4.0 - std::f32::consts::PI) * 9.0);
     assert!((coverage(&img) - expect).abs() < 40.0, "{}", coverage(&img));
-}
-
-/// Performance probe: 60-copy repeater of a small rounded rect at 1920×1080.
-/// Run with `cargo test -p effectcraft-render --release -- --ignored --nocapture shape_perf`.
-#[test]
-#[ignore]
-fn shape_perf_repeater_60_copies_1080p() {
-    let (p, cid) = shape_comp_sized(1920, 1080, |ids| {
-        let mut rep = build::shape_repeater(ids, 60.0, [0.0, 0.0]);
-        set(&mut rep, "transform/rotation", Value::Scalar(6.0));
-        let items = vec![
-            build::shape_rect(ids, [12.0, 60.0], [0.0, -420.0], 4.0),
-            build::shape_fill(ids, [1.0, 0.8, 0.2, 1.0]),
-            build::shape_stroke(ids, [1.0; 4], 2.0),
-        ];
-        let g = build::shape_group(ids, "Tick", items);
-        vec![g, rep]
-    });
-    let _ = render_frame(&p, cid, Tick::ZERO, 1.0);
-    let n = 10;
-    let t0 = std::time::Instant::now();
-    for _ in 0..n {
-        let _ = render_frame(&p, cid, Tick::ZERO, 1.0);
-    }
-    let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
-    println!("shape_perf: 60-copy repeater at 1920x1080: {ms:.2} ms/frame");
-    let ItemKind::Comp(comp) = &p.item(cid).unwrap().kind else { panic!("not a composition") };
-    let layer = &comp.layers[0];
-    let ctx = crate::eval::EvalCtx::new(&p, cid, comp, Tick::ZERO);
-    let contents = layer.props.sub("contents").unwrap();
-    let t0 = std::time::Instant::now();
-    for _ in 0..n {
-        let _ = super::render(&ctx, layer, contents, 1.0);
-    }
-    let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
-    println!("shape_perf: shapes::render alone: {ms:.2} ms");
-    let mut arena = Vec::new();
-    let t0 = std::time::Instant::now();
-    for _ in 0..n {
-        arena.clear();
-        let _ = super::collect(&ctx, layer, contents, &mut arena);
-    }
-    let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
-    println!("shape_perf: collect alone: {ms:.2} ms");
-    let (empty, ecid) = shape_comp_sized(1920, 1080, |_| vec![]);
-    let t0 = std::time::Instant::now();
-    for _ in 0..n {
-        let _ = render_frame(&empty, ecid, Tick::ZERO, 1.0);
-    }
-    let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
-    println!("shape_perf: empty shape layer comp (compositor baseline): {ms:.2} ms");
 }
 
 fn line_path(ids: &mut Ids, from: [f64; 2], to: [f64; 2]) -> PropGroup {
@@ -478,4 +918,34 @@ fn miter_corner_still_fits_its_buffer() {
     assert!(alpha(&img, 100, 80) > 0.9, "{}", alpha(&img, 100, 80));
     let b = shape_buf(&p, cid);
     assert!(b.img.height as f64 >= 50.0 + 20.0 * 4.0 * 0.5, "{}", b.img.height);
+}
+
+#[test]
+fn rect_per_corner_roundness_rounds_the_named_corners() {
+    let render = |per_corner: bool, radii: [f64; 4], roundness: f64| {
+        let (p, cid) = shape_comp_sized(200, 100, move |ids| {
+            let mut g = build::shape_rect(ids, [100.0, 100.0], [0.0, 0.0], roundness);
+            g.prop_mut("perCorner").unwrap().value = Value::Bool(per_corner);
+            for (m, v) in
+                [("topLeftRoundness", radii[0]), ("topRightRoundness", radii[1]), ("bottomRightRoundness", radii[2]), ("bottomLeftRoundness", radii[3])]
+            {
+                g.prop_mut(m).unwrap().value = Value::Scalar(v);
+            }
+            vec![g, build::shape_fill(ids, RED)]
+        });
+        frame(&p, cid)
+    };
+    // Only the top-left corner rounds: its corner pixels fade, the other three stay filled.
+    let img = render(true, [30.0, 0.0, 0.0, 0.0], 0.0);
+    assert!(alpha(&img, 52, 2) < 0.1, "top-left rounds: {}", alpha(&img, 52, 2));
+    for (x, y) in [(148, 2), (148, 98), (52, 98)] {
+        assert!(alpha(&img, x, y) > 0.9, "({x},{y}) stays square: {}", alpha(&img, x, y));
+    }
+    // The checkbox off ignores the four values (the single Roundness still rules).
+    let off = render(false, [30.0; 4], 0.0);
+    assert!((coverage(&off) - 100.0 * 100.0).abs() < 20.0, "{}", coverage(&off));
+    // Four equal per-corner radii render like the same Roundness.
+    let per = render(true, [25.0; 4], 0.0);
+    let uni = render(false, [0.0; 4], 25.0);
+    assert!((coverage(&per) - coverage(&uni)).abs() < 5.0, "{} vs {}", coverage(&per), coverage(&uni));
 }

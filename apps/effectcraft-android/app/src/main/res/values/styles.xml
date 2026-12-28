@@ -2,7 +2,7 @@
 <resources>
     <!-- The status and navigation bars stay visible, on black strips the editor keeps clear of. -->
     <style name="Theme.Mobicraft" parent="@android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:windowBackground">@drawable/start</item>
         <item name="android:statusBarColor">@android:color/black</item>
         <item name="android:navigationBarColor">@android:color/black</item>
         <item name="android:windowDrawsSystemBarBackgrounds">true</item>

@@ -9,7 +9,7 @@
 use effectcraft_engine::media_browser as mb;
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Stroke, pos2, vec2};
 
-use crate::icons::Icon;
+use crate::mobile_icons::Icon;
 use crate::mobile_kit as kit;
 use crate::theme::Tokens;
 use crate::{EffectcraftApp, widgets};
@@ -26,7 +26,7 @@ struct ImportState {
 const FILTERS: [(&str, Option<&str>); 4] = [("All", None), ("Video", Some("video")), ("Photos", Some("image")), ("Audio", Some("audio"))];
 
 fn key() -> Id {
-    Id::new("mobile-import-state")
+    Id::unique("mobile-import-state")
 }
 
 /// Draw the import screen over `full`. Returns true when it should close.
@@ -36,10 +36,10 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
     let mut close = false;
 
     // Permission (Android only: the host provides the hook).
-    let access = app.hooks.media_access.as_ref().map(|f| f(false));
+    let access = app.hooks.phone.media_access.as_ref().map(|f| f(false));
     if access == Some(false)
         && !st.asked
-        && let Some(f) = app.hooks.media_access.as_ref()
+        && let Some(f) = app.hooks.phone.media_access.as_ref()
     {
         st.asked = true;
         f(true);
@@ -53,7 +53,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
     let places = browser.places();
     // The listing is cached per folder for a second.
     let now = ctx.input(|i| i.time);
-    let lid = Id::new(("mobile-import-list", dir.clone()));
+    let lid = Id::unique(("mobile-import-list", dir.clone()));
     let cached: Option<(f64, Result<Vec<mb::Entry>, String>)> = ctx.data(|d| d.get_temp(lid));
     let listing = match cached {
         Some((at, l)) if now - at < 1.0 => l,
@@ -71,12 +71,12 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
     let mut do_import: Option<bool> = None;
     let up = browser.parent(&dir);
     // Android: the system gallery and file manager, above the in-app folder browser.
-    let has_pick = app.hooks.pick_media.is_some();
+    let has_pick = app.hooks.phone.pick_media.is_some();
     let pick_h = if has_pick { 76.0 * u } else { 0.0 };
     let mut launch: Option<&'static str> = None;
     let mut pick_rects: Vec<(String, Rect)> = Vec::new();
 
-    egui::Area::new(Id::new("m-import")).order(egui::Order::Foreground).fixed_pos(full.min).constrain(false).show(ctx, |ui| {
+    egui::Area::new(Id::unique("m-import")).order(egui::Order::Foreground).fixed_pos(full.min).constrain(false).show(ctx, |ui| {
         ui.set_clip_rect(full);
         let (r, _) = ui.allocate_exact_size(full.size(), Sense::click());
         ui.painter().rect_filled(r, 0.0, t.panel_bg);
@@ -86,8 +86,8 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
         let head = Rect::from_min_size(r.min, vec2(r.width(), 56.0 * u));
         p.rect_filled(head, 0.0, t.header_bg);
         let back = Rect::from_min_size(head.min, vec2(52.0 * u, head.height()));
-        let resp = ui.interact(back, Id::new("m-imp-close"), Sense::click());
-        crate::icons::paint(&p, Rect::from_center_size(back.center(), vec2(22.0 * u, 22.0 * u)), Icon::Close, t.icon_active);
+        let resp = ui.interact(back, Id::unique("m-imp-close"), Sense::click());
+        crate::mobile_icons::paint(&p, Rect::from_center_size(back.center(), vec2(22.0 * u, 22.0 * u)), Icon::Close, t.icon_active);
         if resp.clicked() {
             close = true;
         }
@@ -102,7 +102,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
                 [("Photos & Videos", "Open the gallery", "media"), ("Audio", "Open the file manager", "audio")].into_iter().enumerate()
             {
                 let b = Rect::from_min_size(pos2(row.min.x + 12.0 * u + i as f32 * (bw + 12.0 * u), row.min.y + 10.0 * u), vec2(bw, pick_h - 14.0 * u));
-                let rs = ui.interact(b, Id::new(("m-imp-pick", kind)), Sense::click());
+                let rs = ui.interact(b, Id::unique(("m-imp-pick", kind)), Sense::click());
                 p.rect_filled(b, 14.0 * u, if rs.is_pointer_button_down_on() { t.accent_hover } else { t.accent });
                 p.text(pos2(b.center().x, b.center().y - 8.0 * u), Align2::CENTER_CENTER, title, Tokens::semibold(14.0), kit::ON_ACCENT);
                 p.text(pos2(b.center().x, b.center().y + 10.0 * u), Align2::CENTER_CENTER, sub, Tokens::ui(11.0), kit::ON_ACCENT);
@@ -129,7 +129,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
                         let (cr, _) = ui.allocate_exact_size(vec2(w, 36.0 * u), Sense::hover());
                         let cr = cr.translate(vec2(0.0, 8.0 * u));
                         let on = *path == dir;
-                        let rs = ui.interact(cr, Id::new(("m-imp-place", path.as_str())), Sense::click());
+                        let rs = ui.interact(cr, Id::unique(("m-imp-place", path.as_str())), Sense::click());
                         let fill = if on {
                             t.accent
                         } else if rs.is_pointer_button_down_on() {
@@ -153,7 +153,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
         let sw = seg.width() / FILTERS.len() as f32;
         for (i, (label, _)) in FILTERS.iter().enumerate() {
             let cr = Rect::from_min_size(pos2(seg.min.x + sw * i as f32, seg.min.y), vec2(sw, seg.height()));
-            let rs = ui.interact(cr, Id::new(("m-imp-filter", i)), Sense::click());
+            let rs = ui.interact(cr, Id::unique(("m-imp-filter", i)), Sense::click());
             let on = st.filter as usize == i;
             if on {
                 p.rect_filled(cr.shrink(3.0 * u), (cr.height() - 6.0 * u) / 2.0, t.accent);
@@ -167,8 +167,8 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
         // Path row: up + the folder.
         let path_row = Rect::from_min_size(pos2(r.min.x, seg.max.y + 4.0 * u), vec2(r.width(), 44.0 * u));
         let upr = Rect::from_min_size(path_row.min, vec2(48.0 * u, path_row.height()));
-        let ur = ui.interact(upr, Id::new("m-imp-up"), Sense::click());
-        crate::icons::paint(
+        let ur = ui.interact(upr, Id::unique("m-imp-up"), Sense::click());
+        crate::mobile_icons::paint(
             &p,
             Rect::from_center_size(upr.center(), vec2(20.0 * u, 20.0 * u)),
             Icon::ChevronLeft,
@@ -205,7 +205,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
         let add_r = Rect::from_min_size(pos2(bar.max.x - 12.0 * u - add_w, bar.center().y - bh / 2.0), vec2(add_w, bh));
         let imp_r = Rect::from_min_size(pos2(add_r.min.x - 8.0 * u - imp_w, add_r.min.y), vec2(imp_w, bh));
         for (rr, text, primary, id) in [(imp_r, "Import", false, "m-imp-go"), (add_r, "Add to comp", true, "m-imp-add")] {
-            let rs = ui.interact(rr, Id::new(id), Sense::click());
+            let rs = ui.interact(rr, Id::unique(id), Sense::click());
             let fill = match (can, primary, rs.is_pointer_button_down_on()) {
                 (false, _, _) => t.field_bg,
                 (true, true, true) => t.accent_hover,
@@ -228,7 +228,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
             p.text(pos2(c.x, c.y - 30.0 * u), Align2::CENTER_CENTER, "Photos, videos and music are only readable", Tokens::ui(12.0), t.text_dim);
             p.text(pos2(c.x, c.y - 12.0 * u), Align2::CENTER_CENTER, "after you allow it in the Android dialog.", Tokens::ui(12.0), t.text_dim);
             let b = Rect::from_center_size(pos2(c.x, c.y + 40.0 * u), vec2(200.0 * u, 48.0 * u));
-            let rs = ui.interact(b, Id::new("m-imp-allow"), Sense::click());
+            let rs = ui.interact(b, Id::unique("m-imp-allow"), Sense::click());
             p.rect_filled(b, b.height() / 2.0, if rs.is_pointer_button_down_on() { t.accent_hover } else { t.accent });
             p.text(b.center(), Align2::CENTER_CENTER, "Allow access", Tokens::semibold(14.0), kit::ON_ACCENT);
             p.text(pos2(c.x, c.y + 86.0 * u), Align2::CENTER_CENTER, "No dialog? Settings > Apps > Mobicraft > Permissions", Tokens::ui(11.0), t.text_faint);
@@ -256,7 +256,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
         egui::ScrollArea::vertical().id_salt("m-imp-scroll").auto_shrink([false, false]).show(&mut child, |ui| {
             for e in shown {
                 let (row, _) = ui.allocate_exact_size(vec2(list.width(), rh), Sense::hover());
-                let rs = ui.interact(row, Id::new(("m-imp-row", e.path.as_str())), Sense::click());
+                let rs = ui.interact(row, Id::unique(("m-imp-row", e.path.as_str())), Sense::click());
                 let picked = st.sel.contains(&e.path);
                 if picked {
                     ui.painter().rect_filled(row, 0.0, t.accent.gamma_multiply(0.22));
@@ -272,7 +272,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
                         _ => Icon::Image,
                     }
                 };
-                crate::icons::paint(
+                crate::mobile_icons::paint(
                     ui.painter(),
                     Rect::from_center_size(pos2(row.min.x + 30.0 * u, row.center().y), vec2(26.0 * u, 26.0 * u)),
                     icon,
@@ -290,7 +290,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
                 let meta = if e.is_dir { "Folder".to_string() } else { format!("{}  ·  {}", e.kind.unwrap_or("file"), human_size(e.size)) };
                 ui.painter().text(pos2(row.min.x + 60.0 * u, row.center().y + 11.0 * u), Align2::LEFT_CENTER, meta, Tokens::ui(11.0), t.text_faint);
                 if e.is_dir {
-                    crate::icons::paint(
+                    crate::mobile_icons::paint(
                         ui.painter(),
                         Rect::from_center_size(pos2(row.max.x - 26.0 * u, row.center().y), vec2(18.0 * u, 18.0 * u)),
                         Icon::ChevronRight,
@@ -322,17 +322,17 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
         app.auto.add(&id, rect, "Import picker");
     }
     if let Some(kind) = launch
-        && let Some(open) = app.hooks.pick_media.as_ref()
+        && let Some(open) = app.hooks.phone.pick_media.as_ref()
     {
         if open(kind) {
             // The result is polled by the editor shell (`mobile::show`) once the picker closes.
-            ctx.data_mut(|d| d.insert_temp(Id::new("mobile-pick-pending"), true));
+            ctx.data_mut(|d| d.insert_temp(Id::unique("mobile-pick-pending"), true));
             close = true;
         } else {
             app.ui.status = "Could not open the picker".to_string();
         }
     }
-    if ask && let Some(f) = app.hooks.media_access.as_ref() {
+    if ask && let Some(f) = app.hooks.phone.media_access.as_ref() {
         f(true);
     }
     if let Some(d) = go {
@@ -388,9 +388,9 @@ fn human_size(b: u64) -> String {
 /// Open the phone's own picker (`"media"`, `"audio"` or `"anymany"` files); what is picked is added
 /// to the composition when it arrives. `false` where there is none (the desktop).
 pub fn pick(app: &mut EffectcraftApp, ctx: &egui::Context, kind: &str) -> bool {
-    let Some(open) = app.hooks.pick_media.as_ref() else { return false };
+    let Some(open) = app.hooks.phone.pick_media.as_ref() else { return false };
     if open(kind) {
-        ctx.data_mut(|d| d.insert_temp(Id::new("mobile-pick-pending"), true));
+        ctx.data_mut(|d| d.insert_temp(Id::unique("mobile-pick-pending"), true));
     } else {
         app.ui.status = "The phone's file picker could not open".into();
     }

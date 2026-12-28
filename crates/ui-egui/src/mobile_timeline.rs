@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use effectcraft_engine::project::{Comp, Layer, LayerId, LayerSource, props::Property};
 use effectcraft_engine::time::Tick;
 
-use crate::icons::Icon;
+use crate::mobile_icons::Icon;
 use crate::mobile_kit as kit;
 use crate::mobile_props as props;
 use crate::theme::Tokens;
@@ -80,7 +80,7 @@ struct Tl {
 }
 
 fn key() -> Id {
-    Id::new("mobile-timeline")
+    Id::unique("mobile-timeline")
 }
 
 fn load(ctx: &egui::Context) -> Tl {
@@ -114,8 +114,8 @@ pub fn layer_icon(l: &Layer) -> Icon {
         LayerSource::Comp { .. } => Icon::Comp,
         LayerSource::Solid { .. } if l.switches.adjustment => Icon::Adjustment,
         LayerSource::Solid { .. } => Icon::Solid,
-        LayerSource::Text => Icon::TextLayer,
-        LayerSource::Shape => Icon::ShapeLayer,
+        LayerSource::Text => Icon::Type,
+        LayerSource::Shape => Icon::Shape,
         LayerSource::Camera => Icon::Camera,
         LayerSource::Light { .. } => Icon::Light,
         LayerSource::Model { .. } | LayerSource::Primitive { .. } => Icon::Cube,
@@ -227,7 +227,7 @@ fn run(app: &mut EffectcraftApp, id: &str, params: Value) {
     }
 }
 
-fn scrub_to(app: &mut EffectcraftApp, secs: f64) {
+pub fn scrub_to(app: &mut EffectcraftApp, secs: f64) {
     if app.playback.playing {
         app.stop();
     }
@@ -239,7 +239,7 @@ fn scrub_to(app: &mut EffectcraftApp, secs: f64) {
     }
 }
 
-fn diamond(p: &egui::Painter, c: Pos2, r: f32, fill: Color32, stroke: Stroke) {
+pub fn diamond(p: &egui::Painter, c: Pos2, r: f32, fill: Color32, stroke: Stroke) {
     p.add(Shape::convex_polygon(vec![c - vec2(0.0, r), c + vec2(r, 0.0), c + vec2(0.0, r), c - vec2(r, 0.0)], fill, stroke));
 }
 
@@ -323,7 +323,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, u: f32) {
     }
 
     let area = Rect::from_min_max(pos2(rect.min.x, rect.min.y), rect.max);
-    let resp = ui.interact(area, Id::new("m-timeline-area"), Sense::click_and_drag());
+    let resp = ui.interact(area, Id::unique("m-timeline-area"), Sense::click_and_drag());
     let list = lines(app, &comp, &st, u);
     let total = list.last().map_or(0.0, |l| l.y + l.h) + 12.0 * u;
     let max_scroll = (total - body.height()).max(0.0);
@@ -390,7 +390,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, u: f32) {
         app,
         ui,
         Rect::from_min_size(corner.min, vec2(nw, corner.height())),
-        Icon::Columns,
+        Icon::SelectAll,
         "Show or hide layer names",
         false,
         true,
@@ -791,7 +791,7 @@ fn paint_ruler(ui: &Ui, app: &EffectcraftApp, comp: &Comp, r: Rect, x_of: &dyn F
     let series = app.shown_series(cid);
     let mut ready = app.frames.cached_frames(&series);
     let opts = app.frame_opts(cid, f64::from(series.scale) / 1000.0);
-    ready.extend(app.frames.disk_frames(&app.render_source(), &series, comp.frame_rate.frame_at(comp.duration), &opts));
+    ready.extend(app.frames.disk_frames(&app.render_source(), &series, 0..comp.frame_rate.frame_at(comp.duration), &opts));
     ready.sort_unstable();
     for run in ready.chunk_by(|a, b| b - a <= 1) {
         if let (Some(a), Some(b)) = (run.first(), run.last()) {
@@ -827,14 +827,14 @@ fn layer_row(
     let icon_at = |x: f32, s: f32| Rect::from_center_size(pos2(x, cy), vec2(s * u, s * u));
     app.auto.add(&format!("mobile.layer.row.{id}"), Rect::from_min_size(r.min, vec2(names_w, r.height())), &l.name);
     if st.narrow {
-        crate::icons::paint(p, icon_at(r.min.x + 23.0 * u, 18.0), layer_icon(l), label.lerp_to_gamma(Color32::WHITE, 0.35));
+        crate::mobile_icons::paint(p, icon_at(r.min.x + 23.0 * u, 18.0), layer_icon(l), label.lerp_to_gamma(Color32::WHITE, 0.35));
     } else {
         let open = st.open.contains(&id);
-        crate::icons::paint(p, icon_at(r.min.x + 15.0 * u, 15.0), if open { Icon::ChevronDown } else { Icon::ChevronRight }, t.text_dim);
-        crate::icons::paint(p, icon_at(r.min.x + 38.0 * u, 17.0), layer_icon(l), label.lerp_to_gamma(Color32::WHITE, 0.35));
+        crate::mobile_icons::paint(p, icon_at(r.min.x + 15.0 * u, 15.0), if open { Icon::ChevronDown } else { Icon::ChevronRight }, t.text_dim);
+        crate::mobile_icons::paint(p, icon_at(r.min.x + 38.0 * u, 17.0), layer_icon(l), label.lerp_to_gamma(Color32::WHITE, 0.35));
         let eye = if l.switches.locked { Icon::Lock } else { Icon::Eye };
         let show = if l.switches.locked || l.switches.video { t.icon } else { t.pressed };
-        crate::icons::paint(p, icon_at(r.min.x + names_w - 18.0 * u, 18.0), eye, show);
+        crate::mobile_icons::paint(p, icon_at(r.min.x + names_w - 18.0 * u, 18.0), eye, show);
         let x = r.min.x + 51.0 * u;
         widgets::text_fit(
             p,

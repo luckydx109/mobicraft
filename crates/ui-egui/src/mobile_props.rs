@@ -12,7 +12,7 @@ use effectcraft_engine::keyframe::{Value, key_at};
 use effectcraft_engine::project::{Layer, LayerId, Node, ParamUi, PropGroup, props::Property};
 use effectcraft_engine::time::Tick;
 
-use crate::icons::Icon;
+use crate::mobile_icons::Icon;
 use crate::mobile_kit::{self as kit, Btn};
 use crate::theme::Tokens;
 use crate::{EffectcraftApp, widgets};
@@ -31,7 +31,7 @@ const LOCAL: &str = "mobile.local";
 /// Ask for text (or a number, on the keypad) for the page itself; `take_local(key)` has the
 /// answer once it is given.
 pub fn ask_local(app: &mut EffectcraftApp, title: &str, text: &str, numeric: bool, key: &str) {
-    let cmd = Cmd::new(LOCAL, json!({}), key);
+    let cmd = Cmd::local(key);
     match text.trim().parse::<f64>() {
         Ok(v) if numeric => ask_value(title, v, cmd),
         _ if numeric => ask_value(title, 0.0, cmd),
@@ -41,6 +41,16 @@ pub fn ask_local(app: &mut EffectcraftApp, title: &str, text: &str, numeric: boo
 
 pub fn take_local(key: &str) -> Option<String> {
     with(|s| s.local.take_if(|l| l.0 == key)).map(|l| l.1)
+}
+
+/// Ask for a colour for the page itself; `take_local_color(key)` has it, also while it is being
+/// chosen.
+pub fn ask_local_color(title: &str, c: [f32; 3], key: &str) {
+    ask_color(title, c, Cmd::local(key));
+}
+
+pub fn take_local_color(key: &str) -> Option<[f32; 3]> {
+    take_local(key).and_then(|s| serde_json::from_str(&s).ok())
 }
 
 /// What the effect list is searched for (empty: not searching).
@@ -68,6 +78,16 @@ pub struct Cmd {
 }
 
 impl Cmd {
+    /// It takes a name: one line, which is mostly replaced as a whole.
+    fn is_name(&self) -> bool {
+        self.id == LOCAL || matches!(self.id.as_str(), "layer.rename" | "markers.set" | "project.rename")
+    }
+
+    /// Keeps the answer for `take_local(key)`.
+    pub fn local(key: &str) -> Cmd {
+        Cmd::new(LOCAL, json!({}), key)
+    }
+
     pub fn new(id: &str, params: Json, field: &str) -> Cmd {
         Cmd { id: id.into(), params, field: field.into() }
     }
@@ -397,7 +417,7 @@ pub fn prop_row(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, uid: 
                 right -= 36.0 * u;
                 let on = !with(|s| s.unlinked);
                 let resp = kit::tap(app, ui, c, "mobile.prop.scaleLink", "Keep proportions");
-                crate::icons::paint(
+                crate::mobile_icons::paint(
                     ui.painter(),
                     Rect::from_center_size(c.center(), vec2(17.0 * u, 17.0 * u)),
                     Icon::Link,
@@ -501,7 +521,12 @@ pub fn chooser(app: &mut EffectcraftApp, ui: &mut Ui, r: Rect, text: &str, id: &
     let resp = kit::tap(app, ui, r, id, text);
     ui.painter().rect_filled(r, 8.0 * u, if resp.is_pointer_button_down_on() { t.pressed } else { t.hover });
     widgets::text_fit(ui.painter(), pos2(r.min.x + 10.0 * u, r.center().y), Align2::LEFT_CENTER, text, Tokens::medium(13.0), r.width() - 32.0 * u, t.text);
-    crate::icons::paint(ui.painter(), Rect::from_center_size(pos2(r.max.x - 13.0 * u, r.center().y), vec2(12.0 * u, 12.0 * u)), Icon::ChevronDown, t.text_dim);
+    crate::mobile_icons::paint(
+        ui.painter(),
+        Rect::from_center_size(pos2(r.max.x - 13.0 * u, r.center().y), vec2(12.0 * u, 12.0 * u)),
+        Icon::ChevronDown,
+        t.text_dim,
+    );
     resp.clicked()
 }
 
@@ -510,7 +535,7 @@ fn number(app: &mut EffectcraftApp, ui: &mut Ui, r: Rect, f: Focus, text: &str, 
     let t = app.tokens;
     let id = format!("mobile.prop.{}.{}", f.uid, f.dim);
     app.auto.add(&id, r, text);
-    let resp = ui.interact(r.expand2(vec2(0.0, 5.0 * u)), Id::new(("m", id.as_str(), f.layer)), Sense::click_and_drag());
+    let resp = ui.interact(r.expand2(vec2(0.0, 5.0 * u)), Id::unique(("m", id.as_str(), f.layer)), Sense::click_and_drag());
     let on = with(|s| s.focus) == Some(f);
     ui.painter().rect_filled(r, 8.0 * u, if resp.is_pointer_button_down_on() { t.pressed } else { t.hover });
     if on {
@@ -594,7 +619,7 @@ pub fn dial(app: &mut EffectcraftApp, ui: &mut Ui, r: Rect, u: f32) {
     }
     let face = Rect::from_min_max(pos2(minus.max.x, r.min.y), pos2(plus.min.x, r.max.y));
     app.auto.add("mobile.dial", face, &name);
-    let resp = ui.interact(face, Id::new("m-dial"), Sense::drag());
+    let resp = ui.interact(face, Id::unique("m-dial"), Sense::drag());
     turn(app, ui, &resp, f, u);
     let p = ui.painter().with_clip_rect(face.intersect(ui.clip_rect()));
     let gap = 9.0 * u;
@@ -694,6 +719,10 @@ pub fn group_rows(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, gro
     {
         collect(g, l.is_3d(), 0, &mut rows);
     }
+    draw_rows(app, ui, w, layer, rows, u)
+}
+
+fn draw_rows(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, rows: Vec<(Option<String>, u64)>, u: f32) -> usize {
     let n = rows.len();
     // A group that only holds other groups needs no heading of its own.
     let bare: Vec<bool> = (0..n).map(|i| rows.get(i).is_some_and(|r| r.0.is_some()) && rows.get(i + 1).is_none_or(|r| r.0.is_some())).collect();
@@ -707,6 +736,64 @@ pub fn group_rows(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, gro
         }
     }
     n
+}
+
+/// The settings of a shape that are seldom needed: shown only when asked for, or when they are
+/// animated.
+const SELDOM: [&str; 9] = ["composite", "rule", "miter", "cap", "join", "mode", "position", "highlightLength", "highlightAngle"];
+
+/// Where a part of a shape stands in its list: colours first, then the form, then what changes it.
+fn shape_place(id: &str) -> u8 {
+    match id {
+        "fill" | "gfill" => 0,
+        "stroke" | "gstroke" => 1,
+        "rect" | "ellipse" | "star" | "path" => 2,
+        "group" => 4,
+        _ => 3,
+    }
+}
+
+fn collect_shape(g: &PropGroup, all: bool, depth: usize, out: &mut Vec<(Option<String>, u64)>) {
+    if depth > 8 {
+        return;
+    }
+    let corners = g.prop("perCorner").is_some_and(|p| p.value == Value::Bool(true));
+    let touched = |p: &Property| !p.keys.is_empty() || p.expr.is_some();
+    for n in &g.children {
+        let Node::Prop(p) = n else { continue };
+        let id = p.match_id.as_str();
+        let of_corner = id.ends_with("Roundness") && matches!(id.get(..3), Some("top" | "bot"));
+        let idle = if of_corner { !corners } else { id == "roundness" && corners };
+        let seldom = SELDOM.contains(&id) || (id == "perCorner" && !corners);
+        if shown(p, false) && (touched(p) || !(idle || !all && seldom)) {
+            out.push((None, p.uid));
+        }
+    }
+    let mut groups: Vec<&PropGroup> = g.children.iter().filter_map(|n| if let Node::Group(s) = n { Some(s) } else { None }).collect();
+    groups.sort_by_key(|s| shape_place(&s.match_id));
+    for s in groups {
+        let extra = matches!(s.match_id.as_str(), "dashes" | "taper" | "wave") || (s.match_id == "transform" && g.match_id == "group");
+        let mut any = false;
+        s.walk("", &mut |_, p| any |= touched(p));
+        if extra && !all && !any {
+            continue;
+        }
+        let at = out.len();
+        out.push((Some(s.name.clone()), s.uid));
+        collect_shape(s, all, depth + 1, out);
+        if out.len() == at + 1 {
+            out.truncate(at);
+        }
+    }
+}
+
+/// A shape layer's settings in the order a phone needs them; without `all` only the usual ones.
+pub fn shape_rows(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, layer: u64, all: bool, u: f32) -> usize {
+    let mut rows = Vec::new();
+    if let Some(g) = app.session.active_comp().and_then(|c| c.layer(LayerId(layer))).and_then(|l| l.props.group("contents")) {
+        collect_shape(g, all, 0, &mut rows);
+    }
+    draw_rows(app, ui, w, layer, rows, u)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -740,7 +827,7 @@ pub fn ask_list(title: &str, options: Vec<(String, Json)>, current: &Json, cmd: 
 
 /// Ask for text: the phone's own text dialog where there is one, else a sheet at the top.
 pub fn ask_text(app: &mut EffectcraftApp, title: &str, text: &str, cmd: Cmd) {
-    if app.hooks.edit_text.as_ref().is_some_and(|open| open(title, text)) {
+    if app.hooks.phone.edit_text.as_ref().is_some_and(|open| open(title, text)) {
         with(|s| s.asking = Some(cmd));
         return;
     }
@@ -763,7 +850,7 @@ pub fn sheets(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, u: f3
     // The system text dialog answered.
     if with(|s| s.asking.is_some()) {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        if let Some(answer) = app.hooks.take_text.as_ref().and_then(|take| take())
+        if let Some(answer) = app.hooks.phone.take_text.as_ref().and_then(|take| take())
             && let Some(cmd) = with(|s| s.asking.take())
             && let Some(text) = answer
         {
@@ -834,7 +921,7 @@ fn pad(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, u: f32, titl
             ui.painter().rect_filled(c, 10.0 * u, fill);
             // The two symbols are drawn, so no font needs to have them.
             match *k {
-                "⌫" => crate::icons::paint(ui.painter(), Rect::from_center_size(c.center(), vec2(20.0 * u, 20.0 * u)), Icon::ChevronLeft, t.text),
+                "⌫" => crate::mobile_icons::paint(ui.painter(), Rect::from_center_size(c.center(), vec2(20.0 * u, 20.0 * u)), Icon::ChevronLeft, t.text),
                 "−" => {
                     ui.painter().text(c.center(), Align2::CENTER_CENTER, "+/-", Tokens::semibold(16.0), t.text);
                 }
@@ -947,8 +1034,8 @@ fn color(
         ui.painter().add(Shape::mesh(m));
         app.auto.add("mobile.color.sv", sv, "Shade");
         app.auto.add("mobile.color.hue", hue, "Hue");
-        let on_sv = ui.interact(sv, Id::new("m-color-sv"), Sense::click_and_drag());
-        let on_hue = ui.interact(hue.expand2(vec2(0.0, 5.0 * u)), Id::new("m-color-hue"), Sense::click_and_drag());
+        let on_sv = ui.interact(sv, Id::unique("m-color-sv"), Sense::click_and_drag());
+        let on_hue = ui.interact(hue.expand2(vec2(0.0, 5.0 * u)), Id::unique("m-color-hue"), Sense::click_and_drag());
         if let Some(p) = on_sv.interact_pointer_pos() {
             hsv[1] = ((p.x - sv.min.x) / sv.width().max(1.0)).clamp(0.0, 1.0);
             hsv[2] = 1.0 - ((p.y - sv.min.y) / sv.height().max(1.0)).clamp(0.0, 1.0);
@@ -1019,7 +1106,7 @@ fn list(
     let row = 46.0 * u;
     let h = (options.len() as f32 * row + 84.0 * u).min(bounds.height() * 0.72);
     let first = ctx.data_mut(|d| {
-        let id = Id::new("m-list-first");
+        let id = Id::unique("m-list-first");
         let was: Option<String> = d.get_temp(id);
         d.insert_temp(id, title.clone());
         was.as_deref() != Some(title.as_str())
@@ -1048,7 +1135,7 @@ fn list(
         close = true;
     }
     if close || out {
-        ctx.data_mut(|d| d.remove::<String>(Id::new("m-list-first")));
+        ctx.data_mut(|d| d.remove::<String>(Id::unique("m-list-first")));
         return None;
     }
     Some(Sheet::List { title, options, current, cmd })
@@ -1068,13 +1155,14 @@ fn text_sheet(app: &mut EffectcraftApp, ctx: &egui::Context, bounds: Rect, u: f3
         let field = Rect::from_min_max(b.min, pos2(b.max.x, b.max.y - 48.0 * u));
         ui.painter().rect_filled(field, 10.0 * u, t.app_bg);
         app.auto.add("mobile.text.field", field, "Text");
-        let resp = ui.put(
-            field.shrink(8.0 * u),
-            egui::TextEdit::multiline(&mut text).font(Tokens::ui(16.0)).frame(egui::Frame::NONE).desired_rows(2).id(Id::new(("m-text-edit", session))),
-        );
-        let seen = Id::new(("m-text-focus", session));
+        let id = Id::unique(("m-text-edit", session));
+        let edit = if cmd.is_name() { egui::TextEdit::singleline(&mut text) } else { egui::TextEdit::multiline(&mut text).desired_rows(2) };
+        let resp = ui.put(field.shrink(8.0 * u), edit.font(Tokens::ui(16.0)).frame(egui::Frame::NONE).id(id));
+        close |= cmd.is_name() && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let seen = Id::unique(("m-text-focus", session));
         if !ui.data(|d| d.get_temp::<bool>(seen)).unwrap_or(false) {
             resp.request_focus();
+            crate::widgets::select_all(ctx, id, &text);
             ui.data_mut(|d| d.insert_temp(seen, true));
         }
         let ok = Rect::from_min_size(pos2(b.max.x - 110.0 * u, b.max.y - 40.0 * u), vec2(110.0 * u, 40.0 * u));

@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_background">#151617</color>
+    <!-- The app's own background, so the first frame follows the starting screen without a jump. -->
+    <color name="app_background">#121212</color>
 </resources>
