@@ -11,6 +11,7 @@ use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::json;
 
 use crate::icons::Icon;
+use crate::mobile_kit as kit;
 use crate::theme::Tokens;
 use crate::{EffectcraftApp, widgets};
 
@@ -98,12 +99,14 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
         if has_pick {
             let row = Rect::from_min_size(pos2(r.min.x, head.max.y), vec2(r.width(), pick_h));
             let bw = (row.width() - 36.0 * u) / 2.0;
-            for (i, (title, sub, kind)) in [("Photos & Videos", "Open the gallery", "media"), ("Audio", "Open the file manager", "audio")].into_iter().enumerate() {
+            for (i, (title, sub, kind)) in
+                [("Photos & Videos", "Open the gallery", "media"), ("Audio", "Open the file manager", "audio")].into_iter().enumerate()
+            {
                 let b = Rect::from_min_size(pos2(row.min.x + 12.0 * u + i as f32 * (bw + 12.0 * u), row.min.y + 10.0 * u), vec2(bw, pick_h - 14.0 * u));
                 let rs = ui.interact(b, Id::new(("m-imp-pick", kind)), Sense::click());
                 p.rect_filled(b, 14.0 * u, if rs.is_pointer_button_down_on() { t.accent_hover } else { t.accent });
-                p.text(pos2(b.center().x, b.center().y - 8.0 * u), Align2::CENTER_CENTER, title, Tokens::semibold(14.0), Color32::WHITE);
-                p.text(pos2(b.center().x, b.center().y + 10.0 * u), Align2::CENTER_CENTER, sub, Tokens::ui(11.0), Color32::from_white_alpha(200));
+                p.text(pos2(b.center().x, b.center().y - 8.0 * u), Align2::CENTER_CENTER, title, Tokens::semibold(14.0), kit::ON_ACCENT);
+                p.text(pos2(b.center().x, b.center().y + 10.0 * u), Align2::CENTER_CENTER, sub, Tokens::ui(11.0), kit::ON_ACCENT);
                 app_auto_add(&mut pick_rects, format!("mobile.import.pick.{kind}"), b);
                 if rs.clicked() {
                     launch = Some(kind);
@@ -115,25 +118,35 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
         let chips = Rect::from_min_size(pos2(r.min.x, head.max.y + pick_h), vec2(r.width(), 52.0 * u));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(chips).id_salt("m-imp-chips"));
         child.set_clip_rect(chips);
-        egui::ScrollArea::horizontal().id_salt("m-imp-chips-scroll").auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(&mut child, |ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(10.0 * u);
-                for (name, path) in &places {
-                    let w = p.layout_no_wrap(name.clone(), Tokens::medium(13.0), Color32::WHITE).size().x + 28.0 * u;
-                    let (cr, _) = ui.allocate_exact_size(vec2(w, 36.0 * u), Sense::hover());
-                    let cr = cr.translate(vec2(0.0, 8.0 * u));
-                    let on = *path == dir;
-                    let rs = ui.interact(cr, Id::new(("m-imp-place", path.as_str())), Sense::click());
-                    let fill = if on { t.accent } else if rs.is_pointer_button_down_on() { t.pressed } else { t.hover };
-                    ui.painter().rect_filled(cr, cr.height() / 2.0, fill);
-                    ui.painter().text(cr.center(), Align2::CENTER_CENTER, name, Tokens::medium(13.0), if on { Color32::WHITE } else { t.text });
-                    if rs.clicked() {
-                        go = Some(path.clone());
+        egui::ScrollArea::horizontal()
+            .id_salt("m-imp-chips-scroll")
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(&mut child, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0 * u);
+                    for (name, path) in &places {
+                        let w = p.layout_no_wrap(name.clone(), Tokens::medium(13.0), Color32::WHITE).size().x + 28.0 * u;
+                        let (cr, _) = ui.allocate_exact_size(vec2(w, 36.0 * u), Sense::hover());
+                        let cr = cr.translate(vec2(0.0, 8.0 * u));
+                        let on = *path == dir;
+                        let rs = ui.interact(cr, Id::new(("m-imp-place", path.as_str())), Sense::click());
+                        let fill = if on {
+                            t.accent
+                        } else if rs.is_pointer_button_down_on() {
+                            t.pressed
+                        } else {
+                            t.hover
+                        };
+                        ui.painter().rect_filled(cr, cr.height() / 2.0, fill);
+                        ui.painter().text(cr.center(), Align2::CENTER_CENTER, name, Tokens::medium(13.0), if on { kit::ON_ACCENT } else { t.text });
+                        if rs.clicked() {
+                            go = Some(path.clone());
+                        }
+                        ui.add_space(8.0 * u);
                     }
-                    ui.add_space(8.0 * u);
-                }
+                });
             });
-        });
 
         // Filter segments.
         let seg = Rect::from_min_size(pos2(r.min.x + 12.0 * u, chips.max.y + 2.0 * u), vec2(r.width() - 24.0 * u, 38.0 * u));
@@ -146,7 +159,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
             if on {
                 p.rect_filled(cr.shrink(3.0 * u), (cr.height() - 6.0 * u) / 2.0, t.accent);
             }
-            p.text(cr.center(), Align2::CENTER_CENTER, label, Tokens::medium(13.0), if on { Color32::WHITE } else { t.text_dim });
+            p.text(cr.center(), Align2::CENTER_CENTER, label, Tokens::medium(13.0), if on { kit::ON_ACCENT } else { t.text_dim });
             if rs.clicked() {
                 st.filter = i as u8;
             }
@@ -156,13 +169,26 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
         let path_row = Rect::from_min_size(pos2(r.min.x, seg.max.y + 4.0 * u), vec2(r.width(), 44.0 * u));
         let upr = Rect::from_min_size(path_row.min, vec2(48.0 * u, path_row.height()));
         let ur = ui.interact(upr, Id::new("m-imp-up"), Sense::click());
-        crate::icons::paint(&p, Rect::from_center_size(upr.center(), vec2(20.0 * u, 20.0 * u)), Icon::ChevronLeft, if up.is_some() { t.icon_active } else { t.text_faint });
+        crate::icons::paint(
+            &p,
+            Rect::from_center_size(upr.center(), vec2(20.0 * u, 20.0 * u)),
+            Icon::ChevronLeft,
+            if up.is_some() { t.icon_active } else { t.text_faint },
+        );
         if ur.clicked()
             && let Some(parent) = &up
         {
             go = Some(parent.clone());
         }
-        widgets::text_fit(&p, pos2(upr.max.x, path_row.center().y), Align2::LEFT_CENTER, &dir, Tokens::mono(11.0), r.width() - upr.width() - 12.0 * u, t.text_dim);
+        widgets::text_fit(
+            &p,
+            pos2(upr.max.x, path_row.center().y),
+            Align2::LEFT_CENTER,
+            &dir,
+            Tokens::mono(11.0),
+            r.width() - upr.width() - 12.0 * u,
+            t.text_dim,
+        );
 
         // Bottom action bar.
         let bar = Rect::from_min_max(pos2(r.min.x, r.max.y - 80.0 * u), r.max);
@@ -171,7 +197,9 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
         let n = st.sel.len();
         let can = n > 0;
         let label = if can { format!("{n} selected") } else { "Tap files to select".to_string() };
-        p.text(pos2(bar.min.x + 14.0 * u, bar.center().y), Align2::LEFT_CENTER, label, Tokens::medium(12.0), if can { t.text } else { t.text_faint });
+        if can || r.width() > 360.0 * u {
+            p.text(pos2(bar.min.x + 14.0 * u, bar.center().y), Align2::LEFT_CENTER, label, Tokens::medium(12.0), if can { t.text } else { t.text_faint });
+        }
         let bh = 46.0 * u;
         let add_w = 118.0 * u;
         let imp_w = 96.0 * u;
@@ -187,7 +215,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
                 (true, false, false) => t.hover,
             };
             p.rect_filled(rr, bh / 2.0, fill);
-            p.text(rr.center(), Align2::CENTER_CENTER, text, Tokens::semibold(13.0), if can { Color32::WHITE } else { t.text_faint });
+            p.text(rr.center(), Align2::CENTER_CENTER, text, Tokens::semibold(13.0), if can { kit::ON_ACCENT } else { t.text_faint });
             if can && rs.clicked() {
                 do_import = Some(primary);
             }
@@ -203,8 +231,8 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
             let b = Rect::from_center_size(pos2(c.x, c.y + 40.0 * u), vec2(200.0 * u, 48.0 * u));
             let rs = ui.interact(b, Id::new("m-imp-allow"), Sense::click());
             p.rect_filled(b, b.height() / 2.0, if rs.is_pointer_button_down_on() { t.accent_hover } else { t.accent });
-            p.text(b.center(), Align2::CENTER_CENTER, "Allow access", Tokens::semibold(14.0), Color32::WHITE);
-            p.text(pos2(c.x, c.y + 86.0 * u), Align2::CENTER_CENTER, "No dialog? Settings > Apps > EffectCraft > Permissions", Tokens::ui(11.0), t.text_faint);
+            p.text(b.center(), Align2::CENTER_CENTER, "Allow access", Tokens::semibold(14.0), kit::ON_ACCENT);
+            p.text(pos2(c.x, c.y + 86.0 * u), Align2::CENTER_CENTER, "No dialog? Settings > Apps > Mobicraft > Permissions", Tokens::ui(11.0), t.text_faint);
             if rs.clicked() {
                 ask = true;
             }
@@ -245,12 +273,30 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -
                         _ => Icon::Image,
                     }
                 };
-                crate::icons::paint(ui.painter(), Rect::from_center_size(pos2(row.min.x + 30.0 * u, row.center().y), vec2(26.0 * u, 26.0 * u)), icon, if e.is_dir { t.text_dim } else { t.icon_active });
-                widgets::text_fit(ui.painter(), pos2(row.min.x + 60.0 * u, row.center().y - 8.0 * u), Align2::LEFT_CENTER, &e.name, Tokens::medium(14.0), row.width() - 130.0 * u, t.text);
+                crate::icons::paint(
+                    ui.painter(),
+                    Rect::from_center_size(pos2(row.min.x + 30.0 * u, row.center().y), vec2(26.0 * u, 26.0 * u)),
+                    icon,
+                    if e.is_dir { t.text_dim } else { t.icon_active },
+                );
+                widgets::text_fit(
+                    ui.painter(),
+                    pos2(row.min.x + 60.0 * u, row.center().y - 8.0 * u),
+                    Align2::LEFT_CENTER,
+                    &e.name,
+                    Tokens::medium(14.0),
+                    row.width() - 130.0 * u,
+                    t.text,
+                );
                 let meta = if e.is_dir { "Folder".to_string() } else { format!("{}  ·  {}", e.kind.unwrap_or("file"), human_size(e.size)) };
                 ui.painter().text(pos2(row.min.x + 60.0 * u, row.center().y + 11.0 * u), Align2::LEFT_CENTER, meta, Tokens::ui(11.0), t.text_faint);
                 if e.is_dir {
-                    crate::icons::paint(ui.painter(), Rect::from_center_size(pos2(row.max.x - 26.0 * u, row.center().y), vec2(18.0 * u, 18.0 * u)), Icon::ChevronRight, t.text_faint);
+                    crate::icons::paint(
+                        ui.painter(),
+                        Rect::from_center_size(pos2(row.max.x - 26.0 * u, row.center().y), vec2(18.0 * u, 18.0 * u)),
+                        Icon::ChevronRight,
+                        t.text_faint,
+                    );
                 } else {
                     let c = pos2(row.max.x - 30.0 * u, row.center().y);
                     ui.painter().circle_filled(c, 13.0 * u, if picked { t.accent } else { Color32::TRANSPARENT });
@@ -336,4 +382,16 @@ fn human_size(b: u64) -> String {
     } else {
         format!("{:.2} GB", b / (K * K * K))
     }
+}
+
+/// Open the phone's own picker (`"media"`, `"audio"` or `"anymany"` files); what is picked is added
+/// to the composition when it arrives. `false` where there is none (the desktop).
+pub fn pick(app: &mut EffectcraftApp, ctx: &egui::Context, kind: &str) -> bool {
+    let Some(open) = app.hooks.pick_media.as_ref() else { return false };
+    if open(kind) {
+        ctx.data_mut(|d| d.insert_temp(Id::new("mobile-pick-pending"), true));
+    } else {
+        app.ui.status = "The phone's file picker could not open".into();
+    }
+    true
 }

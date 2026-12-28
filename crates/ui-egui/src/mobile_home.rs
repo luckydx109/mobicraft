@@ -1,5 +1,5 @@
-//! Phone Home / Project Management: a welcome line, New Project, Open Project, the recent
-//! projects and one small community box. New Project opens the composition settings as a
+//! Phone Home / Project Management: New Project, Open Project, the recent projects, and About with
+//! the licences. New Project opens the composition settings as a
 //! full-screen page (it scrolls inside; OK and Cancel stay pinned), and OK opens the editor.
 //! Also the unsaved-changes prompt used when leaving the editor, and the project save helper.
 
@@ -7,14 +7,18 @@ use egui::{Align2, Color32, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::json;
 
 use crate::icons::Icon;
-use crate::mobile_kit::{self as kit, Btn};
 use crate::mobile::data_dir;
+use crate::mobile_kit::{self as kit, Btn};
 use crate::theme::Tokens;
 use crate::{EffectcraftApp, widgets};
 
-/// Community and social links shown on Home: label, address. Edit this list to change them.
-const COMMUNITY: [(&str, &str); 3] =
-    [("Discord", "https://discord.gg/artcraft"), ("GitHub", "https://github.com/storytold/effectcraft"), ("Report a bug", "https://github.com/storytold/effectcraft/issues")];
+/// What About shows: the licences of the work this app is built from.
+const LICENCES: [(&str, &str); 4] = [
+    ("Notices", include_str!("../../../NOTICE")),
+    ("MIT License", include_str!("../../../LICENSE-MIT")),
+    ("Apache License 2.0", include_str!("../../../LICENSE-APACHE")),
+    ("Fonts, icons and other parts", include_str!("../../../ATTRIBUTION.md")),
+];
 
 #[derive(Clone, Copy, PartialEq, Default)]
 enum Screen {
@@ -22,6 +26,7 @@ enum Screen {
     Main,
     New,
     Open,
+    About,
 }
 
 fn screen_key() -> Id {
@@ -71,6 +76,60 @@ pub fn save_project(app: &mut EffectcraftApp, force_new: bool) -> Result<String,
     Ok(path)
 }
 
+/// Seconds after the last change until the project is written.
+const SAVE_AFTER: f64 = 1.5;
+
+/// Write the project shortly after each change. A phone may end the app at any moment without
+/// telling it, so nothing may wait for a Save button.
+pub fn keep_saved(app: &mut EffectcraftApp, ctx: &egui::Context) {
+    /// The revision seen last, since when, and whether writing it failed.
+    #[derive(Clone, Copy)]
+    struct Seen {
+        revision: u64,
+        since: f64,
+        failed: bool,
+    }
+    if !app.session.is_dirty() {
+        return;
+    }
+    let key = Id::new("m-keep-saved");
+    let (now, focused, touching) = ctx.input(|i| (i.time, i.focused, i.pointer.any_down()));
+    let revision = app.session.revision;
+    let seen = ctx.data(|d| d.get_temp::<Seen>(key)).filter(|s| s.revision == revision).unwrap_or(Seen { revision, since: now, failed: false });
+    ctx.data_mut(|d| d.insert_temp(key, seen));
+    if seen.failed {
+        return;
+    }
+    // Another app came to the front: this may be the last frame for a long time.
+    let waits = focused && (touching || app.playback.playing || now - seen.since < SAVE_AFTER);
+    if waits {
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        return;
+    }
+    if !save_quietly(app) {
+        ctx.data_mut(|d| d.insert_temp(key, Seen { failed: true, ..seen }));
+    }
+}
+
+/// Save without a message, unless it fails.
+pub fn save_quietly(app: &mut EffectcraftApp) -> bool {
+    let before = app.session.events.len();
+    match save_project(app, false) {
+        Ok(_) => {
+            let mut i = 0;
+            app.session.events.retain(|e| {
+                i += 1;
+                i <= before || !matches!(e, effectcraft_engine::Event::Toast { error: false, .. })
+            });
+            true
+        }
+        Err(e) => {
+            app.ui.status = format!("Not saved: {e}");
+            false
+        }
+    }
+}
+
 /// The Home page.
 pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, ctx: &egui::Context, full: Rect, u: f32) {
     let t = app.tokens;
@@ -86,11 +145,28 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, ctx: &egui::Context, full: Re
                 }
             }
         }
+        Screen::About => {
+            if about(app, ctx, full, u) {
+                ctx.data_mut(|d| d.insert_temp(screen_key(), Screen::Main));
+            }
+        }
         Screen::Open => {
             if open_picker(app, ctx, full, u) {
                 ctx.data_mut(|d| d.insert_temp(screen_key(), Screen::Main));
             }
         }
+    }
+}
+
+/// When the file was last saved, in words.
+fn saved_when(path: &str) -> String {
+    let Some(ago) = std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()) else { return "Not found".into() };
+    let of = |n: u64, what: &str| format!("Saved {n} {what}{} ago", if n == 1 { "" } else { "s" });
+    match ago.as_secs() / 60 {
+        0 => "Saved just now".into(),
+        m if m < 60 => of(m, "minute"),
+        m if m < 60 * 24 => of(m / 60, "hour"),
+        m => of(m / (60 * 24), "day"),
     }
 }
 
@@ -100,9 +176,8 @@ fn main_screen(app: &mut EffectcraftApp, ui: &mut Ui, ctx: &egui::Context, full:
     let x = full.center().x - w / 2.0;
     let mut y = full.min.y + (full.height() * 0.07).max(24.0 * u);
 
-    // Welcome.
-    ui.painter().text(pos2(full.center().x, y + 16.0 * u), Align2::CENTER_CENTER, "Welcome to", Tokens::ui(15.0), t.text_dim);
-    ui.painter().text(pos2(full.center().x, y + 44.0 * u), Align2::CENTER_CENTER, "EffectCraft", Tokens::semibold(30.0), t.text);
+    ui.painter().text(pos2(full.center().x, y + 24.0 * u), Align2::CENTER_CENTER, "Mobicraft", Tokens::semibold(32.0), t.text);
+    ui.painter().text(pos2(full.center().x, y + 56.0 * u), Align2::CENTER_CENTER, "Motion graphics on your phone", Tokens::ui(14.0), t.text_dim);
     y += 92.0 * u;
 
     // New Project, Open Project: centred, one under the other.
@@ -116,19 +191,10 @@ fn main_screen(app: &mut EffectcraftApp, ui: &mut Ui, ctx: &egui::Context, full:
     }
     y += bh + 26.0 * u;
 
-    // Community box, pinned to the bottom.
-    let box_h = 96.0 * u;
-    let cbox = Rect::from_min_size(pos2(x, full.max.y - box_h - 20.0 * u), vec2(w, box_h));
-    ui.painter().rect_filled(cbox, 16.0 * u, t.panel_bg);
-    ui.painter().rect_stroke(cbox, 16.0 * u, Stroke::new(1.0, t.separator), egui::StrokeKind::Inside);
-    ui.painter().text(pos2(cbox.min.x + 16.0 * u, cbox.min.y + 18.0 * u), Align2::LEFT_CENTER, "Community & Social Links", Tokens::semibold(12.5), t.text_dim);
-    let gap = 8.0 * u;
-    let cw = (cbox.width() - 24.0 * u - gap * (COMMUNITY.len() as f32 - 1.0)) / COMMUNITY.len() as f32;
-    for (i, (label, url)) in COMMUNITY.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(cbox.min.x + 12.0 * u + (cw + gap) * i as f32, cbox.min.y + 38.0 * u), vec2(cw, 40.0 * u));
-        if kit::button(app, ui, r, label, Btn::Secondary, true, &format!("mobile.home.link.{label}"), u) {
-            ctx.open_url(egui::OpenUrl::new_tab(*url));
-        }
+    // Who made the engine, pinned to the bottom.
+    let cbox = Rect::from_min_size(pos2(x, full.max.y - 60.0 * u), vec2(w, 48.0 * u));
+    if kit::button(app, ui, cbox, "About and licences", Btn::Secondary, true, "mobile.home.about", u) {
+        ctx.data_mut(|d| d.insert_temp(screen_key(), Screen::About));
     }
 
     // Recent projects fill the space between.
@@ -151,9 +217,30 @@ fn main_screen(app: &mut EffectcraftApp, ui: &mut Ui, ctx: &egui::Context, full:
             if resp.is_pointer_button_down_on() {
                 ui.painter().rect_filled(r, 12.0 * u, t.pressed);
             }
-            crate::icons::paint(ui.painter(), Rect::from_center_size(pos2(r.min.x + 24.0 * u, r.center().y), vec2(24.0 * u, 24.0 * u)), Icon::Comp, t.icon_active);
-            widgets::text_fit(ui.painter(), pos2(r.min.x + 54.0 * u, r.center().y - 9.0 * u), Align2::LEFT_CENTER, &name, Tokens::semibold(14.0), r.width() - 66.0 * u, t.text);
-            widgets::text_fit(ui.painter(), pos2(r.min.x + 54.0 * u, r.center().y + 11.0 * u), Align2::LEFT_CENTER, path, Tokens::ui(10.5), r.width() - 66.0 * u, t.text_faint);
+            crate::icons::paint(
+                ui.painter(),
+                Rect::from_center_size(pos2(r.min.x + 24.0 * u, r.center().y), vec2(24.0 * u, 24.0 * u)),
+                Icon::Comp,
+                t.icon_active,
+            );
+            widgets::text_fit(
+                ui.painter(),
+                pos2(r.min.x + 54.0 * u, r.center().y - 9.0 * u),
+                Align2::LEFT_CENTER,
+                &name,
+                Tokens::semibold(14.0),
+                r.width() - 66.0 * u,
+                t.text,
+            );
+            widgets::text_fit(
+                ui.painter(),
+                pos2(r.min.x + 54.0 * u, r.center().y + 11.0 * u),
+                Align2::LEFT_CENTER,
+                &saved_when(path),
+                Tokens::ui(12.0),
+                r.width() - 66.0 * u,
+                t.text_faint,
+            );
             ui.painter().line_segment([pos2(r.min.x + 54.0 * u, r.max.y), r.right_bottom()], Stroke::new(1.0, t.separator));
             if resp.clicked() {
                 open = Some(i);
@@ -166,6 +253,43 @@ fn main_screen(app: &mut EffectcraftApp, ui: &mut Ui, ctx: &egui::Context, full:
             Err(e) => app.ui.status = format!("Cannot open the project: {e}"),
         }
     }
+}
+
+/// What this app is and the licences of what it is built from; returns true when done.
+fn about(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -> bool {
+    let t = app.tokens;
+    let mut close = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack));
+    egui::Area::new(Id::new("m-about")).order(egui::Order::Foreground).fixed_pos(full.min).constrain(false).show(ctx, |ui| {
+        ui.set_clip_rect(full);
+        let (r, _) = ui.allocate_exact_size(full.size(), Sense::click());
+        ui.painter().rect_filled(r, 0.0, t.panel_bg);
+        let head = Rect::from_min_size(r.min, vec2(r.width(), 52.0 * u));
+        ui.painter().rect_filled(head, 0.0, t.header_bg);
+        close |= kit::icon_tap(app, ui, Rect::from_min_size(head.min, vec2(48.0 * u, head.height())), Icon::ChevronLeft, "Back", false, true, "mobile.about.back", u);
+        ui.painter().text(pos2(head.min.x + 50.0 * u, head.center().y), Align2::LEFT_CENTER, "About and licences", Tokens::semibold(17.0), t.text);
+        let body = Rect::from_min_max(pos2(r.min.x + 16.0 * u, head.max.y), pos2(r.max.x - 16.0 * u, r.max.y));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt("m-about-body"));
+        child.set_clip_rect(body);
+        egui::ScrollArea::vertical().id_salt("m-about-scroll").auto_shrink([false, false]).show(&mut child, |ui| {
+            let w = ui.available_width() - 8.0 * u;
+            let para = |ui: &mut Ui, text: &str, font: egui::FontId, col: Color32| {
+                let g = ui.painter().layout(text.to_string(), font, col, w);
+                let (r, _) = ui.allocate_exact_size(vec2(w, g.size().y + 12.0 * u), Sense::hover());
+                ui.painter().galley(r.min, g, col);
+            };
+            ui.add_space(14.0 * u);
+            para(ui, "Mobicraft is a phone editor based on EffectCraft, an open source program by the ArtCraft team and the EffectCraft contributors. Mobicraft is a separate project: the ArtCraft team does not make or support it.", Tokens::ui(14.0), t.text);
+            para(ui, "EffectCraft's source: github.com/storytold/effectcraft", Tokens::ui(13.0), t.text_dim);
+            for (name, text) in LICENCES {
+                para(ui, name, Tokens::semibold(15.0), t.text);
+                // In parts, so a long licence only lays out what is on screen.
+                for part in text.split("\n\n") {
+                    para(ui, part, Tokens::ui(11.5), t.text_dim);
+                }
+            }
+        });
+    });
+    close
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -212,8 +336,18 @@ fn open_picker(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32
             px += cw + 8.0 * u;
             let on = *path == dir;
             let resp = kit::tap(app, ui, cr, &format!("mobile.open.place.{name}"), name);
-            ui.painter().rect_filled(cr, cr.height() / 2.0, if on { t.accent } else if resp.is_pointer_button_down_on() { t.pressed } else { t.hover });
-            ui.painter().text(cr.center(), Align2::CENTER_CENTER, name, Tokens::medium(13.0), if on { Color32::WHITE } else { t.text });
+            ui.painter().rect_filled(
+                cr,
+                cr.height() / 2.0,
+                if on {
+                    t.accent
+                } else if resp.is_pointer_button_down_on() {
+                    t.pressed
+                } else {
+                    t.hover
+                },
+            );
+            ui.painter().text(cr.center(), Align2::CENTER_CENTER, name, Tokens::medium(13.0), if on { kit::ON_ACCENT } else { t.text });
             if resp.clicked() {
                 go = Some(path.clone());
             }
@@ -225,7 +359,15 @@ fn open_picker(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32
         {
             go = Some(p.clone());
         }
-        widgets::text_fit(ui.painter(), pos2(upr.max.x, path_row.center().y), Align2::LEFT_CENTER, &dir, Tokens::mono(11.0), r.width() - upr.width() - 12.0 * u, t.text_dim);
+        widgets::text_fit(
+            ui.painter(),
+            pos2(upr.max.x, path_row.center().y),
+            Align2::LEFT_CENTER,
+            &dir,
+            Tokens::mono(11.0),
+            r.width() - upr.width() - 12.0 * u,
+            t.text_dim,
+        );
         // Folders and project files.
         let body = Rect::from_min_max(pos2(r.min.x, path_row.max.y), r.max);
         let entries: Vec<_> = match &listing {
@@ -244,7 +386,19 @@ fn open_picker(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32
         egui::ScrollArea::vertical().id_salt("m-open-scroll").auto_shrink([false, false]).show(&mut child, |ui| {
             for (i, e) in entries.iter().enumerate() {
                 let icon = if e.is_dir { Icon::Folder } else { Icon::Comp };
-                if kit::list_row(app, ui, body.width(), 56.0 * u, Some(icon), &e.name, if e.is_dir { Some("›") } else { None }, None, true, &format!("mobile.open.entry.{i}"), u) {
+                if kit::list_row(
+                    app,
+                    ui,
+                    body.width(),
+                    56.0 * u,
+                    Some(icon),
+                    &e.name,
+                    if e.is_dir { Some("›") } else { None },
+                    None,
+                    true,
+                    &format!("mobile.open.entry.{i}"),
+                    u,
+                ) {
                     if e.is_dir {
                         go = Some(e.path.clone());
                     } else {
@@ -277,9 +431,17 @@ fn open_picker(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32
 // ---------------------------------------------------------------------------------------------
 
 /// Preset: label, width, height.
-const PRESETS: [(&str, u32, u32); 6] = [("Shorts / Reels 9:16", 1080, 1920), ("Square 1:1", 1080, 1080), ("Portrait 4:5", 1080, 1350), ("HD 16:9", 1920, 1080), ("HD 720p", 1280, 720), ("4K UHD", 3840, 2160)];
+const PRESETS: [(&str, u32, u32); 6] = [
+    ("Shorts / Reels 9:16", 1080, 1920),
+    ("Square 1:1", 1080, 1080),
+    ("Portrait 4:5", 1080, 1350),
+    ("HD 16:9", 1920, 1080),
+    ("HD 720p", 1280, 720),
+    ("4K UHD", 3840, 2160),
+];
 const RATES: [f64; 5] = [24.0, 25.0, 30.0, 50.0, 60.0];
-const BACKGROUNDS: [(&str, [f32; 3]); 4] = [("Black", [0.0, 0.0, 0.0]), ("White", [1.0, 1.0, 1.0]), ("Dark gray", [0.12, 0.12, 0.13]), ("Midnight", [0.03, 0.04, 0.12])];
+const BACKGROUNDS: [(&str, [f32; 3]); 4] =
+    [("Black", [0.0, 0.0, 0.0]), ("White", [1.0, 1.0, 1.0]), ("Dark gray", [0.12, 0.12, 0.13]), ("Midnight", [0.03, 0.04, 0.12])];
 
 #[derive(Clone)]
 struct Form {
@@ -308,13 +470,17 @@ fn field(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, label: &str, text: &mut 
     let (r, _) = ui.allocate_exact_size(vec2(w, 46.0 * u), Sense::hover());
     app.auto.add(id, r, label);
     ui.painter().rect_filled(r, 12.0 * u, t.field_bg);
-    let mut edit = egui::TextEdit::singleline(text).font(Tokens::medium(15.0)).frame(egui::Frame::NONE).vertical_align(egui::Align::Center).margin(vec2(14.0 * u, 0.0));
-    if numeric {
-        edit = edit.hint_text("0");
+    // A tap opens the keypad or the text dialog, which a phone always has.
+    let resp = ui.interact(r, Id::new(("m-field", id)), Sense::click());
+    if resp.is_pointer_button_down_on() {
+        ui.painter().rect_filled(r, 12.0 * u, t.pressed);
     }
-    let resp = ui.put(r.shrink2(vec2(14.0 * u, 0.0)), edit);
-    if resp.has_focus() {
-        ui.painter().rect_stroke(r, 12.0 * u, Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+    widgets::text_fit(ui.painter(), pos2(r.min.x + 14.0 * u, r.center().y), Align2::LEFT_CENTER, text, Tokens::medium(15.0), r.width() - 28.0 * u, t.text);
+    if resp.clicked() {
+        crate::mobile_props::ask_local(app, label, text, numeric, id);
+    }
+    if let Some(v) = crate::mobile_props::take_local(id) {
+        *text = v;
     }
 }
 
@@ -326,11 +492,13 @@ fn chips(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, labels: &[String], on: i
     let mut rows: Vec<Vec<(usize, f32)>> = vec![vec![]];
     for (i, l) in labels.iter().enumerate() {
         let cw = (ui.painter().layout_no_wrap(l.clone(), Tokens::medium(13.0), Color32::WHITE).size().x + 28.0 * u).min(w);
-        if x + cw > w && !rows.last().unwrap().is_empty() {
+        if x + cw > w && !rows.last().is_none_or(Vec::is_empty) {
             rows.push(vec![]);
             x = 0.0;
         }
-        rows.last_mut().unwrap().push((i, cw));
+        if let Some(row) = rows.last_mut() {
+            row.push((i, cw));
+        }
         x += cw + 8.0 * u;
     }
     for row in rows {
@@ -341,8 +509,18 @@ fn chips(app: &mut EffectcraftApp, ui: &mut Ui, w: f32, labels: &[String], on: i
             cx += cw + 8.0 * u;
             let resp = kit::tap(app, ui, r, &format!("{prefix}.{i}"), &labels[i]);
             let sel = on(i);
-            ui.painter().rect_filled(r, r.height() / 2.0, if sel { t.accent } else if resp.is_pointer_button_down_on() { t.pressed } else { t.hover });
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, &labels[i], Tokens::medium(13.0), if sel { Color32::WHITE } else { t.text });
+            ui.painter().rect_filled(
+                r,
+                r.height() / 2.0,
+                if sel {
+                    t.accent
+                } else if resp.is_pointer_button_down_on() {
+                    t.pressed
+                } else {
+                    t.hover
+                },
+            );
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, &labels[i], Tokens::medium(13.0), if sel { kit::ON_ACCENT } else { t.text });
             if resp.clicked() {
                 hit = Some(i);
             }
@@ -367,7 +545,13 @@ pub fn new_comp_form(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, 
         let head = Rect::from_min_size(r.min, vec2(r.width(), 56.0 * u));
         ui.painter().rect_filled(head, 0.0, t.header_bg);
         ui.painter().line_segment([head.left_bottom(), head.right_bottom()], Stroke::new(1.0, t.app_bg));
-        ui.painter().text(pos2(r.center().x, head.center().y), Align2::CENTER_CENTER, if project { "New Project" } else { "New Composition" }, Tokens::semibold(17.0), t.text);
+        ui.painter().text(
+            pos2(r.center().x, head.center().y),
+            Align2::CENTER_CENTER,
+            if project { "New Project" } else { "New Composition" },
+            Tokens::semibold(17.0),
+            t.text,
+        );
         if kit::icon_tap(app, ui, Rect::from_min_size(head.min, vec2(52.0 * u, head.height())), Icon::Close, "Cancel", false, true, "mobile.comp.close", u) {
             result = Some(false);
         }
@@ -381,8 +565,13 @@ pub fn new_comp_form(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, 
         if kit::button(app, ui, Rect::from_min_size(pos2(fx, by), vec2(cw, 48.0 * u)), "Cancel", Btn::Secondary, true, "mobile.comp.cancel", u) {
             result = Some(false);
         }
-        let (w, h, fps, secs) = (f.width.trim().parse::<u32>().ok(), f.height.trim().parse::<u32>().ok(), f.rate.trim().parse::<f64>().ok(), f.secs.trim().parse::<f64>().ok());
-        let valid = w.is_some_and(|v| (4..=30000).contains(&v)) && h.is_some_and(|v| (4..=30000).contains(&v)) && fps.is_some_and(|v| (1.0..=240.0).contains(&v)) && secs.is_some_and(|v| v >= 0.1) && !f.name.trim().is_empty();
+        let (w, h, fps, secs) =
+            (f.width.trim().parse::<u32>().ok(), f.height.trim().parse::<u32>().ok(), f.rate.trim().parse::<f64>().ok(), f.secs.trim().parse::<f64>().ok());
+        let valid = w.is_some_and(|v| (4..=30000).contains(&v))
+            && h.is_some_and(|v| (4..=30000).contains(&v))
+            && fps.is_some_and(|v| (1.0..=240.0).contains(&v))
+            && secs.is_some_and(|v| v >= 0.1)
+            && !f.name.trim().is_empty();
         if kit::button(app, ui, Rect::from_min_size(pos2(fx + cw + 12.0 * u, by), vec2(cw, 48.0 * u)), "OK", Btn::Primary, valid, "mobile.comp.ok", u) {
             create = true;
         }
@@ -473,10 +662,10 @@ pub fn new_comp_form(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, 
 }
 
 // ---------------------------------------------------------------------------------------------
-// Leaving the editor with unsaved changes
+// Leaving the editor when saving failed
 // ---------------------------------------------------------------------------------------------
 
-/// The "Save changes?" prompt. `Some(true)`: go Home (saved or discarded); `Some(false)`: stay.
+/// Asked only when the project could not be written. `Some(true)`: go Home (saved or discarded); `Some(false)`: stay.
 pub fn confirm_leave(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, u: f32) -> Option<bool> {
     let t = app.tokens;
     let mut out: Option<bool> = None;
@@ -490,18 +679,45 @@ pub fn confirm_leave(app: &mut EffectcraftApp, ctx: &egui::Context, full: Rect, 
     kit::overlay(ctx, "m-leave", card, |ui| {
         ui.painter().rect_filled(card, 20.0 * u, t.panel_bg);
         ui.painter().rect_stroke(card, 20.0 * u, Stroke::new(1.0, t.separator), egui::StrokeKind::Inside);
-        ui.painter().text(pos2(card.center().x, card.min.y + 34.0 * u), Align2::CENTER_CENTER, "Save changes?", Tokens::semibold(18.0), t.text);
-        ui.painter().text(pos2(card.center().x, card.min.y + 64.0 * u), Align2::CENTER_CENTER, "Your project has unsaved changes.", Tokens::ui(13.0), t.text_dim);
+        ui.painter().text(pos2(card.center().x, card.min.y + 34.0 * u), Align2::CENTER_CENTER, "Leave without saving?", Tokens::semibold(18.0), t.text);
+        ui.painter().text(pos2(card.center().x, card.min.y + 64.0 * u), Align2::CENTER_CENTER, "The project could not be saved.", Tokens::ui(13.0), t.text_dim);
         let bw = w - 40.0 * u;
         let x = card.min.x + 20.0 * u;
-        if kit::button(app, ui, Rect::from_min_size(pos2(x, card.min.y + 88.0 * u), vec2(bw, 44.0 * u)), "Save", Btn::Primary, true, "mobile.leave.save", u) {
+        if kit::button(
+            app,
+            ui,
+            Rect::from_min_size(pos2(x, card.min.y + 88.0 * u), vec2(bw, 44.0 * u)),
+            "Try again",
+            Btn::Primary,
+            true,
+            "mobile.leave.save",
+            u,
+        ) {
             save = true;
         }
         let half = (bw - 10.0 * u) / 2.0;
-        if kit::button(app, ui, Rect::from_min_size(pos2(x, card.min.y + 140.0 * u), vec2(half, 44.0 * u)), "Don't save", Btn::Danger, true, "mobile.leave.discard", u) {
+        if kit::button(
+            app,
+            ui,
+            Rect::from_min_size(pos2(x, card.min.y + 140.0 * u), vec2(half, 44.0 * u)),
+            "Leave",
+            Btn::Danger,
+            true,
+            "mobile.leave.discard",
+            u,
+        ) {
             out = Some(true);
         }
-        if kit::button(app, ui, Rect::from_min_size(pos2(x + half + 10.0 * u, card.min.y + 140.0 * u), vec2(half, 44.0 * u)), "Cancel", Btn::Secondary, true, "mobile.leave.cancel", u) {
+        if kit::button(
+            app,
+            ui,
+            Rect::from_min_size(pos2(x + half + 10.0 * u, card.min.y + 140.0 * u), vec2(half, 44.0 * u)),
+            "Cancel",
+            Btn::Secondary,
+            true,
+            "mobile.leave.cancel",
+            u,
+        ) {
             out = Some(false);
         }
     });

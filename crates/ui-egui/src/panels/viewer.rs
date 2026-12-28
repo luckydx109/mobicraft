@@ -1073,6 +1073,10 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             painter.add(egui::Shape::closed_line(sq.clone(), Stroke::new(1.0, col)));
             for i in 0..8 {
                 let hp = if i < 4 { sq[i] } else { sq[i - 4] + (sq[(i - 3) % 4] - sq[i - 4]) * 0.5 };
+                // MOBILE-HOOK: a small layer on a phone keeps its corners only, so it stays visible.
+                if i >= 4 && crate::mobile::active() && (sq[1] - sq[0]).length().min((sq[2] - sq[1]).length()) < hs * 5.0 {
+                    continue;
+                }
                 let hr = Rect::from_center_size(hp, vec2(hs, hs));
                 painter.rect_filled(hr, 0.0, col);
                 painter.rect_stroke(hr, 0.0, Stroke::new(1.0, Color32::from_black_alpha(120)), StrokeKind::Outside);

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Mobicraft's own mark, drawn for this project: an easing curve between two keyframes. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M36,70 C58,70 50,38 72,38"
+        android:strokeColor="#FF8D63"
+        android:strokeWidth="6"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M36,59 L47,70 L36,81 L25,70 Z"
+        android:fillColor="#F2F0EC" />
+    <path
+        android:pathData="M72,27 L83,38 L72,49 L61,38 Z"
+        android:fillColor="#FF8D63" />
+</vector>

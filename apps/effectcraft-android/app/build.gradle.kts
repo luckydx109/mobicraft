@@ -3,11 +3,11 @@ plugins {
 }
 
 android {
-    namespace = "ai.storyteller.effectcraft"
+    namespace = "app.mobicraft.editor"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "ai.storyteller.effectcraft"
+        applicationId = "app.mobicraft.editor"
         minSdk = 26
         targetSdk = 35
         versionCode = 1

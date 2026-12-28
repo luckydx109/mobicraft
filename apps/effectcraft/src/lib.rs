@@ -96,18 +96,42 @@ pub fn create_app(cc: &eframe::CreationContext<'_>) -> MobileApp {
     let mut session = effectcraft_host::session();
     session.check_footage_on_open = true;
     session.autosave.background = true;
+    // Settings and the recent projects live in the app's own storage.
+    if let Some(dir) = storage_access::data_dir() {
+        session.config = Some(std::sync::Arc::new(effectcraft_engine::config::DirConfig::new(dir.join("settings"))));
+    }
     session.load_settings();
+    // First start. Android gives apps no home folder, so the PC defaults would point nowhere.
+    if let Some(dir) = storage_access::data_dir().filter(|_| session.prefs.disk.disk_cache_folder.trim().is_empty()) {
+        let cache = |name: &str| dir.join("cache").join(name).to_string_lossy().into_owned();
+        let disk = &mut session.prefs.disk;
+        disk.disk_cache_folder = cache("frames");
+        disk.media_cache_folder = cache("media");
+        disk.conformed_media_folder = cache("audio");
+        disk.disk_cache_max_gb = 1;
+        // A phone shares its memory: with the PC's cache sizes Android would end the app.
+        let memory = &mut session.prefs.memory;
+        memory.ram_reserved_gb = 2;
+        memory.layer_cache_mb = 256;
+        memory.media_cache_mb = 256;
+        memory.preview_cache_mb = 512;
+        session.prefs_changed();
+        session.save_prefs();
+    }
 
     let mut app = EffectcraftApp::new(session);
     app.set_gpu_failure_bridge(gpu_failures);
-    // The touch shell (`effectcraft_ui_egui::mobile`) has its own Home screen.
-    app.ui.start_screen = false;
+    // The touch shell (`effectcraft_ui_egui::mobile`) draws its own Home screen for this.
+    app.ui.start_screen = true;
 
     app.hooks.audio_device = Some(Box::new(audio_out::open));
     app.hooks.audio_devices = Some(Box::new(audio_out::devices));
     app.hooks.media_access = Some(Box::new(storage_access::media_access));
     app.hooks.window_insets = Some(Box::new(storage_access::window_insets));
     app.hooks.pick_media = Some(Box::new(storage_access::pick_media));
+    app.hooks.edit_text = Some(Box::new(storage_access::edit_text));
+    app.hooks.take_text = Some(Box::new(storage_access::take_text));
+    app.hooks.save_to_gallery = Some(Box::new(storage_access::save_to_gallery));
     app.hooks.take_picked = Some(Box::new(storage_access::take_picked));
     // The PC panels' file dialogs: Save / Export / Collect Files answer with the app's own storage,
     // Open goes to the system file manager.
@@ -121,6 +145,20 @@ pub fn create_app(cc: &eframe::CreationContext<'_>) -> MobileApp {
     MobileApp { app, launch: launch_guard::Launch::begin(None, false), drawn: false }
 }
 
+/// The one graphics backend to open the window with: Vulkan when the phone has a driver wgpu can
+/// use, else OpenGL ES. Never both: Android ties the window to Vulkan as soon as a Vulkan surface
+/// exists, and OpenGL ES could then not draw to it (the app would close at launch).
+#[cfg(target_os = "android")]
+fn phone_backend() -> eframe::wgpu::Backends {
+    use eframe::wgpu::{Backends, Instance, InstanceDescriptor};
+    let mut d = InstanceDescriptor::new_without_display_handle();
+    d.backends = Backends::VULKAN;
+    let found = pollster::block_on(Instance::new(d).enumerate_adapters(Backends::VULKAN));
+    let backend = if found.is_empty() { Backends::GL } else { Backends::VULKAN };
+    log::info!("graphics: {backend:?}, {} Vulkan device(s)", found.len());
+    backend
+}
+
 /// Android entry point: the full engine with the touch UI in a NativeActivity.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
@@ -130,14 +168,19 @@ pub fn android_main(app: android_activity::AndroidApp) {
         effectcraft_ui_egui::mobile::set_data_dir(&dir.to_string_lossy());
         storage_access::set_data_dir(&dir);
     }
-    android_logger::init_once(android_logger::Config::default().with_tag("EffectCraft").with_max_level(log::LevelFilter::Info));
+    storage_access::set_activity(Some(app.activity_as_ptr()));
+    // Keeps the activity's reference alive while the app runs.
+    let alive = app.clone();
+    android_logger::init_once(android_logger::Config::default().with_tag("Mobicraft").with_max_level(log::LevelFilter::Info));
     effectcraft_engine::logging::install_panic_hook();
-    log::info!("EffectCraft Android: starting");
+    log::info!("Mobicraft: starting");
     effectcraft_engine::text::fonts::scan_system_in_background();
 
-    let options = eframe::NativeOptions { android_app: Some(app), wgpu_options: wgpu_options(None), ..Default::default() };
-    let result = eframe::run_native("EffectCraft", options, Box::new(|cc| Ok(Box::new(create_app(cc)))));
+    let options = eframe::NativeOptions { android_app: Some(app), wgpu_options: wgpu_options(Some(phone_backend())), ..Default::default() };
+    let result = eframe::run_native("Mobicraft", options, Box::new(|cc| Ok(Box::new(create_app(cc)))));
     if let Err(e) = result {
-        log::error!("EffectCraft Android run_native error: {e:?}");
+        log::error!("Mobicraft run_native error: {e:?}");
     }
+    storage_access::set_activity(None);
+    drop(alive);
 }

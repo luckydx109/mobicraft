@@ -184,7 +184,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, bounds: Rect, u: 
                 })
                 .collect();
             let mut pick = None;
-            close = kit::popup(app.tokens, &ctx, "m-vb-pop", anchor, bounds, vec2(w, 44.0 * u * rows.len() as f32 + 12.0 * u), u, |ui, inner| pick = choices(app, ui, inner, &rows, "mag", u));
+            close = kit::popup(app.tokens, &ctx, "m-vb-pop", anchor, bounds, vec2(w, 44.0 * u * rows.len() as f32 + 12.0 * u), u, |ui, inner| {
+                pick = choices(app, ui, inner, &rows, "mag", u)
+            });
             if let Some(i) = pick {
                 app.ui.viewer.pan = [0.0, 0.0];
                 app.ui.viewer.zoom = match MAGS[i] {
@@ -205,7 +207,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, bounds: Rect, u: 
                 ("Auto".into(), r == Resolution::Auto),
             ];
             let mut pick = None;
-            close = kit::popup(app.tokens, &ctx, "m-vb-pop", anchor, bounds, vec2(w, 44.0 * u * rows.len() as f32 + 12.0 * u), u, |ui, inner| pick = choices(app, ui, inner, &rows, "res", u));
+            close = kit::popup(app.tokens, &ctx, "m-vb-pop", anchor, bounds, vec2(w, 44.0 * u * rows.len() as f32 + 12.0 * u), u, |ui, inner| {
+                pick = choices(app, ui, inner, &rows, "res", u)
+            });
             if let Some(i) = pick {
                 run(app, &ctx, ["view.res.full", "view.res.half", "view.res.third", "view.res.quarter", "view.res.auto"][i]);
                 close = true;
@@ -222,7 +226,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, bounds: Rect, u: 
                 ("3D Reference Axes".into(), app.session.prefs.three_d.show_reference_axes),
             ];
             let mut pick = None;
-            close = kit::popup(app.tokens, &ctx, "m-vb-pop", anchor, bounds, vec2(w, 44.0 * u * rows.len() as f32 + 12.0 * u), u, |ui, inner| pick = choices(app, ui, inner, &rows, "grid", u));
+            close = kit::popup(app.tokens, &ctx, "m-vb-pop", anchor, bounds, vec2(w, 44.0 * u * rows.len() as f32 + 12.0 * u), u, |ui, inner| {
+                pick = choices(app, ui, inner, &rows, "grid", u)
+            });
             if let Some(i) = pick {
                 let v = &mut app.ui.viewer;
                 match i {
@@ -239,9 +245,15 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, bounds: Rect, u: 
             let mut rows: Vec<(String, bool)> = Channel::ALL.iter().map(|c| (c.label().to_string(), vo.channel == *c)).collect();
             rows.push(("Colorize".into(), vo.colorized));
             let mut pick = None;
-            close = kit::popup(app.tokens, &ctx, "m-vb-pop", anchor, bounds, vec2(w, 44.0 * u * rows.len() as f32 + 12.0 * u), u, |ui, inner| pick = choices(app, ui, inner, &rows, "channel", u));
+            close = kit::popup(app.tokens, &ctx, "m-vb-pop", anchor, bounds, vec2(w, 44.0 * u * rows.len() as f32 + 12.0 * u), u, |ui, inner| {
+                pick = choices(app, ui, inner, &rows, "channel", u)
+            });
             if let Some(i) = pick {
-                let params = if i < Channel::ALL.len() { json!({"channel": Channel::ALL[i].id()}) } else { json!({"channel": vo.channel.id(), "colorized": !vo.colorized}) };
+                let params = if i < Channel::ALL.len() {
+                    json!({"channel": Channel::ALL[i].id()})
+                } else {
+                    json!({"channel": vo.channel.id(), "colorized": !vo.colorized})
+                };
                 let _ = app.session.execute("view.channel", params);
                 if i < Channel::ALL.len() {
                     close = true;
@@ -251,7 +263,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, bounds: Rect, u: 
         Pop::Fast => {
             let rows: Vec<(String, bool)> = FastPreviews::ALL.iter().map(|m| (m.label().to_string(), vo.fast_previews == *m)).collect();
             let mut pick = None;
-            close = kit::popup(app.tokens, &ctx, "m-vb-pop", anchor, bounds, vec2(w, 44.0 * u * rows.len() as f32 + 12.0 * u), u, |ui, inner| pick = choices(app, ui, inner, &rows, "fast", u));
+            close = kit::popup(app.tokens, &ctx, "m-vb-pop", anchor, bounds, vec2(w, 44.0 * u * rows.len() as f32 + 12.0 * u), u, |ui, inner| {
+                pick = choices(app, ui, inner, &rows, "fast", u)
+            });
             if let Some(i) = pick {
                 let _ = app.session.execute("view.fastPreviewMode", json!({"mode": FastPreviews::ALL[i].id()}));
                 close = true;
@@ -260,7 +274,16 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, bounds: Rect, u: 
         Pop::View3D => {
             let rows: Vec<(String, bool)> = View3D::ALL.iter().map(|v| (v.label().to_string(), *v == cur3)).collect();
             let mut pick = None;
-            close = kit::popup(app.tokens, &ctx, "m-vb-pop", anchor, bounds, vec2(w, (44.0 * u * rows.len() as f32 + 12.0 * u).min(bounds.height() * 0.6)), u, |ui, inner| pick = choices(app, ui, inner, &rows, "3d", u));
+            close = kit::popup(
+                app.tokens,
+                &ctx,
+                "m-vb-pop",
+                anchor,
+                bounds,
+                vec2(w, (44.0 * u * rows.len() as f32 + 12.0 * u).min(bounds.height() * 0.6)),
+                u,
+                |ui, inner| pick = choices(app, ui, inner, &rows, "3d", u),
+            );
             if let Some(i) = pick {
                 let _ = app.session.execute("view.set3DView", json!({"view": View3D::ALL[i].id()}));
                 close = true;
@@ -270,7 +293,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, bounds: Rect, u: 
             let cur = app.session.state.view_layout;
             let rows: Vec<(String, bool)> = vec![("1 View".into(), cur <= 1), ("2 Views".into(), cur == 2), ("4 Views".into(), cur == 4)];
             let mut pick = None;
-            close = kit::popup(app.tokens, &ctx, "m-vb-pop", anchor, bounds, vec2(w, 44.0 * u * rows.len() as f32 + 12.0 * u), u, |ui, inner| pick = choices(app, ui, inner, &rows, "layout", u));
+            close = kit::popup(app.tokens, &ctx, "m-vb-pop", anchor, bounds, vec2(w, 44.0 * u * rows.len() as f32 + 12.0 * u), u, |ui, inner| {
+                pick = choices(app, ui, inner, &rows, "layout", u)
+            });
             if let Some(i) = pick {
                 let views = [1, 2, 4][i];
                 let _ = app.session.execute("view.layout", json!({ "views": views }));
@@ -293,7 +318,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut Ui, rect: Rect, bounds: Rect, u: 
                 if kit::icon_tap(app, ui, plus, Icon::Plus, "Exposure up", false, true, "mobile.view.exposure.up", u) {
                     delta = 0.5;
                 }
-                ui.painter().text(row.center(), egui::Align2::CENTER_CENTER, format!("{:+.1} stops", vo.exposure), crate::theme::Tokens::semibold(16.0), t.text);
+                ui.painter().text(
+                    row.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{:+.1} stops", vo.exposure),
+                    crate::theme::Tokens::semibold(16.0),
+                    t.text,
+                );
                 let rr = Rect::from_min_size(egui::pos2(inner.min.x, row.max.y + 8.0 * u), vec2(inner.width(), 46.0 * u));
                 if kit::button(app, ui, rr, "Reset exposure", kit::Btn::Secondary, vo.exposure != 0.0, "mobile.view.exposure.reset", u) {
                     reset = true;
