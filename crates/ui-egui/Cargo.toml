@@ -31,7 +31,7 @@ web-time = { workspace = true }
 kurbo = { workspace = true }
 image = { workspace = true }
 # Preview pictures with transparency (`src/frame_file.rs`); already built for the disk cache.
-lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 eframe = { workspace = true, features = ["accesskit"] }
@@ -41,7 +41,7 @@ sys-locale = { workspace = true }
 
 [dev-dependencies]
 egui_kittest = { workspace = true, features = ["eframe", "wgpu"] }
-pollster = "0.4"
+pollster = "1.0"
 effectcraft-host = { workspace = true }
 exr = { workspace = true }
 
